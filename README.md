@@ -6,15 +6,15 @@ calls the native clone and no-replace rename operations.
 
 ## Link from Blood
 
-For a standalone package, use a local Git clone and pin its full commit ID.
-Replace the URL and revision below, keep any existing FFI settings and run
-`blood pkg lock`. Both the library and the dependency must allow `.Fs`.
-If the consuming package limits its own capabilities, include `.Fs` there too.
+For a standalone package, pin a commit from GitHub, keep any existing FFI
+settings, and run `blood pkg lock`. Both the library and the dependency must
+allow `.Fs`. If the consuming package limits its own capabilities, include
+`.Fs` there too.
 
 ```blood
 deps: [Dep {
     name: "bcow"
-    source: .Git { url: "file:///path/to/bcow", rev: "<40-hex-digit commit>" }
+    source: .Git { url: "https://github.com/vilmerfrost/bcow.git", rev: "<40-hex-digit commit>" }
     caps: [.Fs]
     allow_ffi: true
 }]
