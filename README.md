@@ -6,11 +6,25 @@ calls the native clone and no-replace rename operations.
 
 ## Link from Blood
 
-Add both packages to the same Blood workspace. For sibling packages, include
-these fields in the consuming package's manifest. Keep any existing FFI settings.
+For a standalone package, use a local Git clone and pin its full commit ID.
+Replace the URL and revision below, keep any existing FFI settings and run
+`blood pkg lock`. Both the library and the dependency must allow `.Fs`.
+If the consuming package limits its own capabilities, include `.Fs` there too.
 
 ```blood
-deps: [Dep { name: "bcow", source: .Path { path: "../bcow" }, allow_ffi: true }]
+deps: [Dep {
+    name: "bcow"
+    source: .Git { url: "file:///path/to/bcow", rev: "<40-hex-digit commit>" }
+    caps: [.Fs]
+    allow_ffi: true
+}]
+ffi: Ffi {}
+```
+
+For siblings in the same Blood workspace, use these fields instead.
+
+```blood
+deps: [Dep { name: "bcow", source: .Path { path: "../bcow" }, caps: [.Fs], allow_ffi: true }]
 ffi: Ffi {}
 ```
 
