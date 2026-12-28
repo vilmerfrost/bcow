@@ -1,0 +1,276 @@
+namespace bcow
+
+@derive(Copy, Eq, Show)
+pub enum CloneMode { NativeCow, ByteCopy }
+
+@derive(Copy, Eq, Show)
+pub enum CowError { Unsupported, NotFound, AlreadyExists, Symlink, InvalidPath, Io { code: i32 } }
+
+@derive(Copy, Eq, Show)
+pub struct CloneResult {
+    pub files_cloned_cow: u64,
+    pub files_copied_fallback: u64,
+    pub dirs_created: u64,
+    pub bytes_logical: u64,
+    pub skipped: u64,
+}
+
+pub shareable extern service CowSys {
+    @target(os: "macos")
+    fn clone_at(src: i32, parent: i32, name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "bcow_fclonefileat";
+    @target(os: "linux")
+    fn reflink(src: i32, dst: i32) -> i32 fails { std.os.Errno } = "bcow_ficlone";
+    fn publish(parent: i32, temp: std.ffi.CStr, name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "bcow_publish";
+}
+
+priv fn classify(code: i32) -> CowError {
+    if code == std.os.ENOENT { return .NotFound }
+    if code == std.os.EEXIST { return .AlreadyExists }
+    if code == std.os.ELOOP { return .Symlink }
+    if code == std.os.ENOTSUP { return .Unsupported }
+    if code == std.os.EINVAL || code == std.os.ENOTDIR { return .InvalidPath }
+    .Io { code }
+}
+
+priv fn step(move dir: std.os.DirFd, part: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    defer std.os.DirFd.close_quiet(move dir)
+    dir.open_dir_at_nofollow(part)?
+}
+
+// Open one component at a time. O_NOFOLLOW alone only protects the last one.
+priv fn directory(path: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = std.os.DirFd.open_dir_nofollow(if path.starts_with("/") { "/" } else { "." })?
+    for part in path.split("/") {
+        if !part.is_empty() && part != "." { dir = step(move dir, part)? }
+    }
+    move dir
+}
+
+priv struct Path { parent: str, leaf: str }
+
+priv fn split_path(path: str) -> Path fails { std.os.Errno } {
+    let leaf = std.path.file_name(path) ?? ""
+    if leaf.is_empty() || leaf == "." || leaf == ".." || path.ends_with("/") || path.contains("\0") {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    Path { parent: std.path.parent(path) ?? "", leaf }
+}
+
+priv fn c_name(name: str) -> std.ffi.CStr needs { std.mem.Arena } fails { std.os.Errno } {
+    try { std.ffi.CStr.from_str(name)? }
+    catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
+}
+
+priv fn fresh_name() -> str needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("bcow")
+    ".bcow-$pid-$nonce"
+}
+
+priv fn create(dir: std.os.DirFd, name: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    dir.open_at_bytes(name, flags, 384u32)?
+}
+
+priv fn copy_bytes(src: std.os.Fd, dst: std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
+    let buf = std.bytes.Bytes.zeroed(65536)
+    while true {
+        let n = src.read(mut buf.slice_mut(0, buf.len()))?
+        if n == 0 { break }
+        std.os.write_all(dst, buf.view_range(0, n))?
+    }
+}
+
+priv fn unsupported(code: i32) -> bool {
+    code == std.os.ENOTSUP || code == std.os.EXDEV || code == std.os.ENOSYS ||
+        (std.os.target() is .Linux && (code == std.os.EINVAL || code == std.os.ENOTTY))
+}
+
+// Only an unsupported clone syscall may select the byte path.
+priv fn fallback(code: i32, allowed: bool) -> CloneMode fails { std.os.Errno } {
+    if !unsupported(code) { fail std.os.Errno { code } }
+    if !allowed { fail std.os.Errno { code: std.os.ENOTSUP } }
+    .ByteCopy
+}
+
+priv fn fill(src: std.os.Fd, dst: std.os.Fd, allow_fallback: bool) -> CloneMode
+    needs { std.os.Libc, CowSys } fails { std.os.Errno }
+{
+    if std.os.target() is .Linux {
+        let mode = try {
+            let _ = CowSys.reflink(src.borrow().raw_fd(), dst.borrow().raw_fd())?
+            CloneMode.NativeCow
+        } catch { std.os.Errno { code } => fallback(code, allow_fallback)? }
+        if mode is .NativeCow { return mode }
+    }
+    copy_bytes(src, dst)?
+    .ByteCopy
+}
+
+// Close before publication so a late write error leaves no visible result.
+priv fn staged(src: std.os.Fd, dir: std.os.DirFd, name: str, perms: u32, allow_fallback: bool) -> CloneMode
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno }
+{
+    let temp = fresh_name()
+    let dst = create(dir, temp)?
+    errdefer { let _ = try dir.unlink_at(temp, 0) }
+    let mode = {
+        defer std.os.close(move dst)?
+        let result = fill(src, dst, allow_fallback)?
+        std.os.fchmod(dst.borrow().raw_fd(), perms)?
+        result
+    }
+    try {
+        provide { std.mem.Arena } {
+            let _ = CowSys.publish(dir.raw_fd(), c_name(temp)?, c_name(name)?)?
+        }
+    } catch {
+        std.os.Errno { code } => {
+            // Kernels without no-replace rename can still publish atomically with linkat.
+            if code != std.os.ENOSYS && code != std.os.EINVAL && code != std.os.ENOTSUP {
+                fail std.os.Errno { code }
+            }
+            dir.link_at_bytes(temp, dir, name, 0)?
+            dir.unlink_at(temp, 0)?
+        },
+    }
+    mode
+}
+
+priv fn clone_at(from: std.os.DirFd, source: str, to: std.os.DirFd, name: str, allow_fallback: bool) -> (CloneMode, u64)
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno }
+{
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let src = from.open_at_bytes(source, flags, 0u32)?
+    defer std.os.close_quiet(move src)
+    let meta = std.sys.stat_meta(src.fstat()?)
+    if meta.kind != .File { fail std.os.Errno { code: std.os.EINVAL } }
+    if std.os.target() is .MacOs {
+        let mode = try {
+            provide { std.mem.Arena } {
+                let _ = CowSys.clone_at(src.borrow().raw_fd(), to.raw_fd(), c_name(name)?)?
+            }
+            CloneMode.NativeCow
+        } catch { std.os.Errno { code } => fallback(code, allow_fallback)? }
+        if mode is .NativeCow { return (mode, meta.len) }
+    }
+    (staged(src, to, name, meta.mode.to_u32() & 511u32, allow_fallback)?, meta.len)
+}
+
+/// Clone a regular file into an absent destination. Neither path may traverse links.
+pub fn clone_file(src: str, dst: str, allow_fallback: bool) -> CloneMode
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { CowError }
+{
+    try {
+        let a = split_path(src)?
+        let b = split_path(dst)?
+        let from = directory(a.parent)?
+        defer std.os.DirFd.close_quiet(move from)
+        let to = directory(b.parent)?
+        defer std.os.DirFd.close_quiet(move to)
+        let (mode, _) = clone_at(from, a.leaf, to, b.leaf, allow_fallback)?
+        mode
+    } catch { std.os.Errno { code } => fail classify(code) }
+}
+
+priv fn metadata(dir: std.os.DirFd, name: str) -> std.sys.Stat needs { std.os.Libc } fails { std.os.Errno } {
+    std.sys.stat_meta(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?)
+}
+
+// Compare pinned directories, including ancestors of a relative destination.
+priv fn check_outside(src: std.os.DirFd, parent: std.os.DirFd) needs { std.os.Libc } fails { std.os.Errno } {
+    let source = metadata(src, ".")?.file_id()
+    loop (current: std.os.DirFd = parent.open_dir_at_nofollow(".")?) {
+        defer std.os.DirFd.close_quiet(move current)
+        let here = metadata(current, ".")?.file_id()
+        if here == source { fail std.os.Errno { code: std.os.EINVAL } }
+        if here == metadata(current, "..")?.file_id() { break }
+        continue(current.open_dir_at_nofollow("..")?)
+    }
+}
+
+priv fn walk(src: std.os.DirFd, parent: std.os.DirFd, name: str, prefix: str,
+    skip_names: Vec<str>, allow_fallback: bool, mut result: CloneResult)
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno }
+{
+    let source = metadata(src, ".")?
+    parent.mkdir_at_bytes(name, 448u32)?
+    let dst = parent.open_dir_at_nofollow(name)?
+    defer std.os.DirFd.close_quiet(move dst)
+    result.dirs_created = result.dirs_created + 1
+    let cursor = std.os.DirCursor.new()
+    let buffer = std.bytes.Bytes.new()
+    loop {
+        let .Some(entry) = cursor.next(src, mut buffer, 16384)? else { break }
+        let raw = buffer.view_range(entry.name_off, entry.name_off + entry.name_len)
+        let info = std.sys.stat_meta(src.fstatat_bytes(raw, std.os.AT_SYMLINK_NOFOLLOW)?)
+        // str paths cannot represent arbitrary bytes. Count them instead of silently omitting them.
+        let .Ok(leaf) = try std.text.from_utf8_slice(raw) else {
+            result.skipped = result.skipped + 1
+            continue
+        }
+        let path = if prefix.is_empty() { leaf.clone() } else { "$prefix/$leaf" }
+        if skip_names.contains(leaf) || skip_names.contains(path) {
+            result.skipped = result.skipped + 1
+            continue
+        }
+        match info.kind {
+            .Dir => {
+                let child = src.open_dir_at_nofollow(leaf)?
+                defer std.os.DirFd.close_quiet(move child)
+                walk(child, dst, leaf, path, skip_names, allow_fallback, mut result)?
+            },
+            .File => {
+                let (mode, size) = clone_at(src, leaf, dst, leaf, allow_fallback)?
+                if mode is .NativeCow {
+                    result.files_cloned_cow = result.files_cloned_cow + 1
+                } else {
+                    result.files_copied_fallback = result.files_copied_fallback + 1
+                }
+                result.bytes_logical = result.bytes_logical + size
+            },
+            .Symlink | .Other => { result.skipped = result.skipped + 1 },
+        }
+    }
+    // Restore directory permissions after populating read-only subtrees.
+    std.os.fchmod(dst.raw_fd(), source.mode.to_u32() & 511u32)?
+}
+
+/// Create a fresh tree. Counts include the new root and one skip per excluded subtree.
+pub fn clone_tree(src_dir: str, dst_dir: str, skip_names: Vec<str>, allow_fallback: bool) -> CloneResult
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { CowError }
+{
+    if src_dir.is_empty() { fail .InvalidPath }
+    try {
+        let path = split_path(dst_dir)?
+        let src = directory(src_dir)?
+        defer std.os.DirFd.close_quiet(move src)
+        let parent = directory(path.parent)?
+        defer std.os.DirFd.close_quiet(move parent)
+        check_outside(src, parent)?
+        let result = CloneResult { files_cloned_cow: 0, files_copied_fallback: 0, dirs_created: 0,
+            bytes_logical: 0, skipped: 0 }
+        walk(src, parent, path.leaf, "", skip_names, allow_fallback, mut result)?
+        result
+    } catch { std.os.Errno { code } => fail classify(code) }
+}
+
+priv fn probe(dir: str) -> bool needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno } {
+    let parent = directory(dir)?
+    defer std.os.DirFd.close_quiet(move parent)
+    let src = fresh_name()
+    let dst = "$src.clone"
+    let file = create(parent, src)?
+    defer parent.unlink_at(src, 0)?
+    {
+        defer std.os.close(move file)?
+        std.os.write_all(file, b"bcow")?
+    }
+    let (mode, _) = clone_at(parent, src, parent, dst, false)?
+    parent.unlink_at(dst, 0)?
+    mode is .NativeCow
+}
+
+/// Require a successful native clone of a nonempty file and successful cleanup.
+pub fn probe_cow_support(dir: str) -> bool needs { std.os.Libc, CowSys, std.sys.Fs } {
+    !dir.is_empty() && (probe(dir) ?? false)
+}

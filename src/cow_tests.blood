@@ -1,0 +1,209 @@
+namespace bcow
+
+test "native probe cleans up both files" {
+    provide { std.sys.Host, std.os.Libc, CowSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let supported = probe_cow_support(tmp.path())
+        std.sys.Stdio.eprintln("probe_cow_support=$supported")
+        if std.os.target() is .MacOs { assert supported }
+        assert std.sys.Fs.list(tmp.path())?.is_empty()
+        assert !probe_cow_support(tmp.join("missing")?)
+    }
+}
+
+test "strict native clone and independent in-place writes" {
+    provide { std.sys.Host, std.os.Libc, CowSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = tmp.join("source")?
+        let dst = tmp.join("copy")?
+        std.sys.write_text(src, "first")?
+        if std.os.target() is .Linux && !probe_cow_support(tmp.path()) {
+            assert (try clone_file(src, dst, false)) is .Err(CowError.Unsupported)
+            assert !std.sys.Fs.exists(dst)?
+            assert clone_file(src, dst, true)? == .ByteCopy
+        } else {
+            let mode = clone_file(src, dst, false)?
+            std.sys.Stdio.eprintln("allow_fallback=false mode=$mode")
+            assert mode == .NativeCow
+        }
+        assert std.sys.Fs.read_text(dst)? == "first"
+        let a = std.sys.Fs.open(src, .ReadWrite)?
+        defer std.sys.Fs.close(move a)?
+        let b = std.sys.Fs.open(dst, .ReadWrite)?
+        defer std.sys.Fs.close(move b)?
+        assert std.sys.Fs.stat_fd(a)?.file_id() != std.sys.Fs.stat_fd(b)?.file_id()
+        assert std.sys.Fs.write_at(b, 0, b"other")? == 5
+        assert std.sys.Fs.read_text(src)? == "first"
+        assert std.sys.Fs.write_at(a, 0, b"third")? == 5
+        assert std.sys.Fs.read_text(dst)? == "other"
+        assert std.sys.Fs.read_text(src)? == "third"
+    }
+}
+
+test "tree preserves permissions, skips names and counts logical bytes" {
+    provide { std.sys.Host, std.os.Libc, CowSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = tmp.join("source")?
+        let dst = tmp.join("copy")?
+        std.sys.Fs.make_dir_all("$src/bin/nested")?
+        std.sys.Fs.make_dir_all("$src/.git")?
+        std.sys.write_text("$src/.git/config", "excluded")?
+        std.sys.write_text("$src/bin/.env", "excluded")?
+        std.sys.write_text("$src/bin/nested/data", "hello")?
+        std.sys.write_text("$src/readme", "abc")?
+        let script = "#!/bin/sh\nexit 0\n"
+        std.sys.write_text("$src/bin/run", script)?
+        let fd = std.os.open("$src/bin/run", std.os.O_RDONLY, 0u32)?
+        defer std.os.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), 493u32)?
+        let native = std.os.target() is .MacOs || probe_cow_support(tmp.path())
+        let result = clone_tree(src, dst, [".git", ".env"], !native)?
+        std.sys.Stdio.eprintln("files_cloned_cow=${result.files_cloned_cow} files_copied_fallback=${result.files_copied_fallback} dirs_created=${result.dirs_created} bytes_logical=${result.bytes_logical} skipped=${result.skipped}")
+        if native {
+            assert result.files_cloned_cow == 3
+            assert result.files_copied_fallback == 0
+        } else {
+            assert result.files_cloned_cow == 0
+            assert result.files_copied_fallback == 3
+        }
+        assert result.dirs_created == 3
+        assert result.bytes_logical == 8 + script.len()
+        assert result.skipped == 2
+        assert !std.sys.Fs.exists("$dst/.git")?
+        assert !std.sys.Fs.exists("$dst/bin/.env")?
+        assert std.sys.Fs.read_text("$dst/bin/run")? == script
+        assert (std.sys.Fs.stat("$dst/bin/run")?.mode & 511u16) == 493u16
+        assert std.sys.Fs.read_text("$dst/bin/nested/data")? == "hello"
+        std.sys.write_text("$dst/bin/nested/data", "changed")?
+        assert std.sys.Fs.read_text("$src/bin/nested/data")? == "hello"
+    }
+}
+
+test "outside symlinks never supply bytes or receive writes" {
+    provide { std.sys.Host, std.os.Libc, CowSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = tmp.join("src")?
+        let dst = tmp.join("dst")?
+        let outside = tmp.join("outside")?
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.write_text("$outside/value", "original")?
+        std.sys.Fs.symlink("$outside/value", "$src/link")?
+        std.sys.Fs.symlink(outside, "$src/dir")?
+        std.sys.Fs.symlink("$outside/missing", "$src/dangling")?
+        assert (try clone_file("$src/link", dst, true)) is .Err(CowError.Symlink)
+        assert (try clone_file("$src/dir/value", dst, true)).is_err()
+        assert (try clone_file("$outside/value", "$src/link", true)).is_err()
+        assert (try clone_file("$outside/value", "$src/dangling", true)).is_err()
+        assert (try clone_file("$outside/value", "$src/dir/new", true)).is_err()
+        assert (try clone_tree("$src/dir", dst, [], true)).is_err()
+        assert !probe_cow_support("$src/dir")
+        let result = clone_tree(src, dst, [], true)?
+        assert result.skipped == 3
+        assert result.bytes_logical == 0
+        assert std.sys.Fs.list(dst)?.is_empty()
+        assert std.sys.Fs.list(outside)?.len() == 1
+        assert std.sys.Fs.read_text("$outside/value")? == "original"
+        assert std.sys.Fs.read_link("$src/link")? == "$outside/value"
+    }
+}
+
+test "missing source, existing targets and nested destination are refused" {
+    provide { std.sys.Host, std.os.Libc, CowSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = tmp.join("source")?
+        let dst = tmp.join("copy")?
+        assert (try clone_file(src, dst, true)) is .Err(CowError.NotFound)
+        std.sys.write_text(src, "source")?
+        std.sys.write_text(dst, "keep")?
+        assert (try clone_file(src, dst, true)) is .Err(CowError.AlreadyExists)
+        assert std.sys.Fs.read_text(dst)? == "keep"
+        let tree = tmp.join("tree")?
+        std.sys.Fs.make_dir_all("$tree/child")?
+        assert (try clone_tree(tree, dst, [], true)) is .Err(CowError.AlreadyExists)
+        assert (try clone_tree(tree, "$tree/child/new", [], true)) is .Err(CowError.InvalidPath)
+        assert !std.sys.Fs.exists("$tree/child/new")?
+        assert std.sys.Fs.list(tmp.path())?.len() == 3
+    }
+}
+
+test "relative exclusion only prunes the specified subtree" {
+    provide { std.sys.Host, std.os.Libc, CowSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = tmp.join("source")?
+        let dst = tmp.join("copy")?
+        std.sys.Fs.make_dir_all("$src/a/cache")?
+        std.sys.Fs.make_dir_all("$src/b/cache")?
+        std.sys.write_text("$src/a/cache/data", "gone")?
+        std.sys.write_text("$src/b/cache/data", "kept")?
+        let result = clone_tree(src, dst, ["a/cache"], true)?
+        assert result.skipped == 1
+        assert result.dirs_created == 4
+        assert result.bytes_logical == 4
+        assert !std.sys.Fs.exists("$dst/a/cache")?
+        assert std.sys.Fs.read_text("$dst/b/cache/data")? == "kept"
+    }
+}
+
+@target(os: "macos")
+test "system to data volume uses strict refusal or atomic fallback" {
+    provide { std.sys.Host, std.os.Libc, CowSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = "/bin/cat"
+        let dst = tmp.join("copy")?
+        assert (try clone_file(src, dst, false)) is .Err(CowError.Unsupported)
+        assert std.sys.Fs.list(tmp.path())?.is_empty()
+        let mode = clone_file(src, dst, true)?
+        std.sys.Stdio.eprintln("cross-device strict=Unsupported fallback=$mode")
+        assert mode == .ByteCopy
+        assert std.sys.Fs.read(src)? == std.sys.Fs.read(dst)?
+        assert (std.sys.Fs.stat(dst)?.mode & 511u16) == (std.sys.Fs.stat(src)?.mode & 511u16)
+        assert (try clone_file(src, dst, true)) is .Err(CowError.AlreadyExists)
+        assert std.sys.Fs.list(tmp.path())?.len() == 1
+    }
+}
+
+test "only unsupported native errors permit fallback" {
+    assert fallback(std.os.EXDEV, true)? == .ByteCopy
+    assert fallback(std.os.ENOTSUP, true)? == .ByteCopy
+    assert fallback(std.os.ENOSYS, true)? == .ByteCopy
+    assert (try fallback(std.os.EXDEV, false)) == .Err(std.os.Errno { code: std.os.ENOTSUP })
+    assert (try fallback(std.os.EACCES, true)) == .Err(std.os.Errno { code: std.os.EACCES })
+    if std.os.target() is .Linux {
+        assert fallback(std.os.EINVAL, true)? == .ByteCopy
+        assert fallback(std.os.ENOTTY, true)? == .ByteCopy
+    }
+}
+
+test "directory cursor counts all chunks and unrepresentable names" {
+    provide { std.sys.Host, std.os.Libc, CowSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = tmp.join("source")?
+        let dst = tmp.join("copy")?
+        std.sys.Fs.make_dir_all(src)?
+        let long_name = "entry-"
+        for _ in 0..16 { long_name.push("0123456789") }
+        for i in 0..100 { std.sys.write_text("$src/$long_name-$i", "v")? }
+        let skipped = 0u64
+        if std.os.target() is .Linux {
+            let dir = directory(src)?
+            defer std.os.DirFd.close_quiet(move dir)
+            let raw = [255u8]
+            dir.mkdir_at_bytes(raw, 448u32)?
+            skipped = 1
+        }
+        let result = clone_tree(src, dst, [], true)?
+        assert result.skipped == skipped
+        assert result.files_cloned_cow + result.files_copied_fallback == 100
+        assert result.bytes_logical == 100
+        assert std.sys.Fs.list(dst)?.len() == 100
+    }
+}
