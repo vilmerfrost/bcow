@@ -4,9 +4,12 @@ priv const META_FILE: str = ".bcow-slot.meta"
 priv const META_SCHEMA_VERSION: u64 = 1
 priv const MAX_META_BYTES: u64 = 65536
 priv const MAX_SEGMENT_LEN: u64 = 128
-priv const MAX_ISOLATION_CHECKS: u64 = 256
+priv const MAX_FINGERPRINT_LEN: u64 = 4096
+priv const STAGE_ZERO_TTL_GRACE_MS: u64 = 5000
 priv const SLOT_PREFIX: str = "slot-"
 priv const STAGE_PREFIX: str = ".stage-"
+priv const TRASH_PREFIX: str = ".trash-"
+priv const ACQ_STAGE_PREFIX: str = ".bcow-acq-"
 
 /// Configuration for a prewarmed copy-on-write snapshot pool.
 @derive(Eq, Show, std.Json)
@@ -66,12 +69,14 @@ priv struct ValidSlot {
     fingerprint: str,
     created_ms: u64,
     file_count: u64,
+    dir_file_id: Option<std.sys.FileId>,
 }
 
 priv enum SlotStatus {
     Valid(ValidSlot),
     Expired(ValidSlot),
     Broken,
+    Missing,
 }
 
 priv fn map_io_kind(kind: std.sys.IoKind) -> CowError {
@@ -107,7 +112,7 @@ priv fn validate_dir_path(path: str) fails { CowError } {
 }
 
 priv fn validate_fingerprint(fingerprint: str) fails { CowError } {
-    if fingerprint.is_empty() { fail .InvalidPath }
+    if fingerprint.is_empty() || fingerprint.len() > MAX_FINGERPRINT_LEN { fail .InvalidPath }
     let i = 0u64
     while i < fingerprint.len() {
         let b = fingerprint.byte(i)
@@ -125,6 +130,11 @@ priv fn join_path(base: str, leaf: str) -> str {
     if base.ends_with("/") { "$base$leaf" } else { "$base/$leaf" }
 }
 
+priv fn join_parent_leaf(parent: str, leaf: str) -> str {
+    if parent.is_empty() { return leaf.clone() }
+    join_path(parent, leaf)
+}
+
 priv fn key_dir_path(spec: PoolSpec) -> str {
     join_path(spec.pool_root, spec.cache_key)
 }
@@ -132,6 +142,60 @@ priv fn key_dir_path(spec: PoolSpec) -> str {
 priv fn is_expired(created_ms: u64, ttl_ms: u64, now_ms: u64) -> bool {
     if now_ms < created_ms { return false }
     (now_ms - created_ms) > ttl_ms
+}
+
+priv fn is_stage_stale(name: str, ttl_ms: u64, now_ms: u64) -> bool {
+    if !name.starts_with(STAGE_PREFIX) { return false }
+    let rest = name[STAGE_PREFIX.len()..name.len()]
+    let .Ok(dash) = try rest.find("-") else { return true }
+    let ts_str = rest[0..dash]
+    let stage_opt: Option<u64> = try std.num.parse_u64(ts_str)
+    let .Some(stage_ms) = stage_opt else { return true }
+    if now_ms <= stage_ms { return false }
+    let grace = if ttl_ms == 0 { STAGE_ZERO_TTL_GRACE_MS } else { ttl_ms }
+    (now_ms - stage_ms) > grace
+}
+
+priv fn ensure_step(move dir: std.os.DirFd, part: str) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    defer std.os.DirFd.close_quiet(move dir)
+    match try dir.open_dir_at_nofollow(part) {
+        .Ok(next) => move next,
+        .Err(e) => {
+            if e.code != std.os.ENOENT {
+                if e.code == std.os.ENOTDIR {
+                    if (try metadata(dir, part)) is .Ok(st) && st.kind == .Symlink {
+                        fail std.os.Errno { code: std.os.ELOOP }
+                    }
+                }
+                fail e
+            }
+            match try dir.mkdir_at_bytes(part, 493u32) {
+                .Ok(_) => {},
+                .Err(me) => {
+                    if me.code != std.os.EEXIST { fail me }
+                },
+            }
+            dir.open_dir_at_nofollow(part)?
+        },
+    }
+}
+
+// Create missing directories one no-follow component at a time so symlinked
+// pool roots or ancestors are rejected before any directory is created.
+priv fn ensure_dir_nofollow(path: str) -> std.os.DirFd
+    needs { std.os.Libc } fails { CowError }
+{
+    try {
+        let dir = std.os.DirFd.open_dir_nofollow(if path.starts_with("/") { "/" } else { "." })?
+        for part in path.split("/") {
+            if !part.is_empty() && part != "." {
+                dir = ensure_step(move dir, part)?
+            }
+        }
+        move dir
+    } catch { std.os.Errno { code } => fail classify(code) }
 }
 
 priv fn compute_integrity_tag(slot_id: str, cache_key: str, fingerprint: str,
@@ -202,8 +266,15 @@ priv fn inspect_slot_entry(key_dir: std.os.DirFd, name: str, spec: PoolSpec, now
     needs { std.os.Libc }
 {
     if (try validate_segment(name)).is_err() { return .Broken }
-    let .Ok(slot_dir) = try key_dir.open_dir_at_nofollow(name) else { return .Broken }
+    let slot_dir = match try key_dir.open_dir_at_nofollow(name) {
+        .Ok(d) => move d,
+        .Err(e) => {
+            if e.code == std.os.ENOENT { return .Missing }
+            return .Broken
+        },
+    }
     defer std.os.DirFd.close_quiet(move slot_dir)
+    let .Ok(slot_st) = try metadata(slot_dir, ".") else { return .Broken }
     let .Some(meta) = read_slot_meta(slot_dir) else { return .Broken }
     if meta.schema_version != META_SCHEMA_VERSION { return .Broken }
     if meta.slot_id != name || meta.cache_key != spec.cache_key { return .Broken }
@@ -225,6 +296,7 @@ priv fn inspect_slot_entry(key_dir: std.os.DirFd, name: str, spec: PoolSpec, now
         fingerprint: meta.fingerprint,
         created_ms: meta.created_ms,
         file_count: meta.file_count,
+        dir_file_id: slot_st.file_id(),
     }
     if is_expired(info.created_ms, spec.ttl_ms, now_ms) {
         .Expired(move info)
@@ -280,46 +352,86 @@ priv fn remove_entry_at(parent: std.os.DirFd, name: str) needs { std.os.Libc } f
     }
 }
 
-priv fn remove_if_empty_dir(dest_dir: str) -> bool needs { std.os.Libc } {
-    let .Ok(parts) = try split_path(dest_dir) else { return false }
-    let .Ok(parent) = try directory(parts.parent) else { return false }
-    defer std.os.DirFd.close_quiet(move parent)
-    (try parent.unlink_at(parts.leaf, std.os.AT_REMOVEDIR)).is_ok()
+priv fn prune_pool_entry(key_dir: std.os.DirFd, name: str) -> bool
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno }
+{
+    let (pid, nonce) = std.sys.Fs.temp_seed("bcow-trash")
+    let trash_name = "$TRASH_PREFIX$pid-$nonce"
+    match try key_dir.rename_at_bytes(name, key_dir, trash_name) {
+        .Ok(_) => {},
+        .Err(e) => {
+            if e.code == std.os.ENOENT { return false }
+            fail e
+        },
+    }
+    remove_entry_at(key_dir, trash_name)?
+    true
 }
 
-priv fn clone_fast_into_dest(src_dir: str, dest_dir: str) -> DirClone
-    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
+priv fn is_dir_empty(dir: std.os.DirFd) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let cursor = std.os.DirCursor.new()
+    let buffer = std.bytes.Bytes.new()
+    let entry = cursor.next(dir, mut buffer, 4096)?
+    entry.is_none()
+}
+
+priv fn check_dest_available(dest_parent: std.os.DirFd, leaf: str)
+    needs { std.os.Libc } fails { CowError }
 {
-    match try clone_dir_fast(src_dir, dest_dir, true) {
-        .Ok(result) => result,
-        .Err(.AlreadyExists) => {
-            if !remove_if_empty_dir(dest_dir) { fail .AlreadyExists }
-            clone_dir_fast(src_dir, dest_dir, true)?
+    match try metadata(dest_parent, leaf) {
+        .Ok(st) => {
+            if st.kind != .Dir { fail .AlreadyExists }
+            let existing = try { dest_parent.open_dir_at_nofollow(leaf)? }
+            catch { std.os.Errno { code } => fail classify(code) }
+            defer std.os.DirFd.close_quiet(move existing)
+            let empty = try { is_dir_empty(existing)? }
+            catch { std.os.Errno { code } => fail classify(code) }
+            if !empty { fail .AlreadyExists }
         },
-        .Err(e) => fail e,
+        .Err(e) => {
+            if e.code != std.os.ENOENT { fail classify(e.code) }
+        },
     }
 }
 
-priv fn clone_tree_into_dest(src_dir: str, dest_dir: str) -> CloneResult
-    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
+priv fn publish_staged_dir(dest_parent: std.os.DirFd, stage_name: str, leaf: str)
+    needs { std.os.Libc, CowSys } fails { CowError }
 {
-    match try clone_tree(src_dir, dest_dir, [], true) {
-        .Ok(result) => result,
-        .Err(.AlreadyExists) => {
-            if !remove_if_empty_dir(dest_dir) { fail .AlreadyExists }
-            clone_tree(src_dir, dest_dir, [], true)?
+    let published = try {
+        provide { std.mem.Arena } {
+            let _ = CowSys.publish(dest_parent.raw_fd(), c_name(stage_name)?, c_name(leaf)?)?
+        }
+        true
+    } catch {
+        std.os.Errno { code } => {
+            if code != std.os.EEXIST && code != std.os.ENOSYS &&
+                code != std.os.EINVAL && code != std.os.ENOTSUP
+            {
+                fail classify(code)
+            }
+            false
         },
-        .Err(e) => fail e,
+    }
+    if published { return }
+    // Handle an existing empty destination directory (or missing no-replace rename).
+    // POSIX renameat of a directory fails atomically with ENOTDIR / ENOTEMPTY / EEXIST
+    // if target is a file, symlink, or non-empty directory.
+    try { dest_parent.rename_at_bytes(stage_name, dest_parent, leaf)? }
+    catch {
+        std.os.Errno { code } => {
+            if code == std.os.EEXIST || code == std.os.ENOTEMPTY || code == std.os.ENOTDIR {
+                fail .AlreadyExists
+            }
+            fail classify(code)
+        },
     }
 }
 
-priv fn verify_dir_isolated(src: std.os.DirFd, dst: std.os.DirFd, mut remaining: u64) -> bool
+priv fn verify_dir_isolated_and_count(src: std.os.DirFd, dst: std.os.DirFd, mut file_count: u64) -> bool
     needs { std.os.Libc } fails { std.os.Errno }
 {
-    if remaining == 0 { return true }
     let names = list_dir_names(dst)?
     for name in names {
-        if remaining == 0 { return true }
         let dst_st = metadata(dst, name)?
         match dst_st.kind {
             .File => {
@@ -328,14 +440,16 @@ priv fn verify_dir_isolated(src: std.os.DirFd, dst: std.os.DirFd, mut remaining:
                 if src_st.kind != .File || dst_st.file_id() == src_st.file_id() {
                     return false
                 }
-                remaining = remaining - 1
+                file_count = file_count + 1
             },
             .Dir => {
                 let .Ok(src_child) = try src.open_dir_at_nofollow(name) else { return false }
                 defer std.os.DirFd.close_quiet(move src_child)
                 let dst_child = dst.open_dir_at_nofollow(name)?
                 defer std.os.DirFd.close_quiet(move dst_child)
-                if !verify_dir_isolated(src_child, dst_child, mut remaining)? { return false }
+                if !verify_dir_isolated_and_count(src_child, dst_child, mut file_count)? {
+                    return false
+                }
             },
             .Symlink | .Other => { return false },
         }
@@ -343,13 +457,112 @@ priv fn verify_dir_isolated(src: std.os.DirFd, dst: std.os.DirFd, mut remaining:
     true
 }
 
-priv fn verify_tree_isolated(src_dir: str, dst_dir: str) -> bool needs { std.os.Libc } {
-    let .Ok(src) = try directory(src_dir) else { return false }
+priv fn verify_tree_isolated_and_count(src_dir: str, dst_dir: str) -> (bool, u64)
+    needs { std.os.Libc }
+{
+    let .Ok(src) = try directory(src_dir) else { return (false, 0) }
     defer std.os.DirFd.close_quiet(move src)
-    let .Ok(dst) = try directory(dst_dir) else { return false }
+    let .Ok(dst) = try directory(dst_dir) else { return (false, 0) }
     defer std.os.DirFd.close_quiet(move dst)
-    let budget = MAX_ISOLATION_CHECKS
-    verify_dir_isolated(src, dst, mut budget) ?? false
+    let count = 0u64
+    let ok = verify_dir_isolated_and_count(src, dst, mut count) ?? false
+    (ok, count)
+}
+
+priv fn verify_tree_isolated(src_dir: str, dst_dir: str) -> bool needs { std.os.Libc } {
+    let (ok, _) = verify_tree_isolated_and_count(src_dir, dst_dir)
+    ok
+}
+
+priv fn slot_still_intact(spec: PoolSpec, slot: ValidSlot, now_ms: u64) -> bool
+    needs { std.os.Libc }
+{
+    let .Ok(key_dir) = try directory(key_dir_path(spec)) else { return false }
+    defer std.os.DirFd.close_quiet(move key_dir)
+    match inspect_slot_entry(key_dir, slot.slot_id, spec, now_ms) {
+        .Valid(cur) =>
+            cur.slot_id == slot.slot_id &&
+            cur.fingerprint == slot.fingerprint &&
+            cur.created_ms == slot.created_ms &&
+            cur.file_count == slot.file_count &&
+            cur.dir_file_id == slot.dir_file_id,
+        .Expired(_) | .Broken | .Missing => false,
+    }
+}
+
+priv fn cleanup_staged_dir(parent: std.os.DirFd, name: str) needs { std.os.Libc } {
+    match try remove_entry_at(parent, name) {
+        .Ok(_) => {},
+        .Err(e) => {
+            // Best-effort cleanup of private staging dir; ENOENT is expected if never created.
+            let _ = e.code
+        },
+    }
+}
+
+priv fn acquire_from_slot(spec: PoolSpec, slot: ValidSlot, dest_dir: str,
+    dest_parent: std.os.DirFd, dest_parts: Path, now_ms: u64) -> Option<AcquireReceipt>
+    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
+{
+    let key_path = key_dir_path(spec)
+    let slot_tree = join_path(join_path(key_path, slot.slot_id), "tree")
+    let (pid, nonce) = std.sys.Fs.temp_seed("bcow-acq")
+    let stage_name = "$ACQ_STAGE_PREFIX$pid-$nonce"
+    let stage_path = join_parent_leaf(dest_parts.parent, stage_name)
+    let outcome = match try clone_dir_fast(slot_tree, stage_path, true) {
+        .Ok(res) => res,
+        .Err(err) => {
+            cleanup_staged_dir(dest_parent, stage_name)
+            if err is .NotFound || !slot_still_intact(spec, slot, now_ms) {
+                return .None
+            }
+            fail err
+        },
+    }
+    errdefer cleanup_staged_dir(dest_parent, stage_name)
+    let (isolated, actual_files) = verify_tree_isolated_and_count(slot_tree, stage_path)
+    let intact = slot_still_intact(spec, slot, now_ms)
+    if !intact || !isolated || actual_files != slot.file_count {
+        cleanup_staged_dir(dest_parent, stage_name)
+        return .None
+    }
+    let probe_dir = if dest_parts.parent.is_empty() { "." } else { dest_parts.parent }
+    let method = match outcome {
+        .Native => "clonefile",
+        .Walked(stats) => cow_method_for_walk(stats, probe_dir),
+    }
+    publish_staged_dir(dest_parent, stage_name, dest_parts.leaf)?
+    .Some(AcquireReceipt {
+        dest_path: dest_dir.clone(),
+        hit_pool: true,
+        cow_method: method,
+        slot_id: slot.slot_id.clone(),
+        isolated: true,
+        files_cloned: actual_files,
+    })
+}
+
+priv fn clone_tree_staged_into_dest(src_dir: str, dest_dir: str,
+    dest_parent: std.os.DirFd, dest_parts: Path) -> AcquireReceipt
+    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
+{
+    let (pid, nonce) = std.sys.Fs.temp_seed("bcow-acq")
+    let stage_name = "$ACQ_STAGE_PREFIX$pid-$nonce"
+    let stage_path = join_parent_leaf(dest_parts.parent, stage_name)
+    errdefer { let _ = try remove_entry_at(dest_parent, stage_name) }
+    let stats = clone_tree(src_dir, stage_path, [], true)?
+    let (isolated, actual_files) = verify_tree_isolated_and_count(src_dir, stage_path)
+    let probe_dir = if dest_parts.parent.is_empty() { "." } else { dest_parts.parent }
+    let method = cow_method_for_walk(stats, probe_dir)
+    publish_staged_dir(dest_parent, stage_name, dest_parts.leaf)?
+    AcquireReceipt {
+        dest_path: dest_dir.clone(),
+        hit_pool: false,
+        cow_method: method,
+        slot_id: "",
+        isolated,
+        files_cloned: actual_files,
+    }
 }
 
 priv fn open_key_dir_optional(spec: PoolSpec) -> Option<std.os.DirFd>
@@ -388,14 +601,12 @@ pub fn seed_slot(spec: PoolSpec, source_dir: str, fingerprint: str, now_ms: u64)
     validate_dir_path(source_dir)?
     validate_fingerprint(fingerprint)?
     let key_path = key_dir_path(spec)
-    try { std.sys.Fs.make_dir_all(key_path)? }
-    catch { std.sys.IoError { kind, .. } => fail map_io_kind(kind) }
-    let key_dir = try { directory(key_path)? }
-    catch { std.os.Errno { code } => fail classify(code) }
+    let key_dir = ensure_dir_nofollow(key_path)?
     defer std.os.DirFd.close_quiet(move key_dir)
     let (pid, nonce) = std.sys.Fs.temp_seed("bcow-slot")
-    let stage_name = "$STAGE_PREFIX$pid-$nonce"
+    let stage_name = "$STAGE_PREFIX$now_ms-$pid-$nonce"
     let slot_id = "$SLOT_PREFIX$now_ms-$pid-$nonce"
+    validate_segment(stage_name)?
     validate_segment(slot_id)?
     try { key_dir.mkdir_at_bytes(stage_name, 448u32)? }
     catch { std.os.Errno { code } => fail classify(code) }
@@ -446,7 +657,8 @@ pub fn seed_slot(spec: PoolSpec, source_dir: str, fingerprint: str, now_ms: u64)
 
 /// Acquire an isolated checkout at `dest_dir` from a matching, non-expired pool
 /// slot, or fall back to cloning `fallback_source_dir`. Refuses unsafe keys and
-/// existing non-empty destinations.
+/// existing non-empty destinations. Multiple callers may acquire from the same
+/// immutable slot concurrently.
 pub fn acquire_checkout(spec: PoolSpec, fingerprint: str, dest_dir: str,
     fallback_source_dir: str, now_ms: u64) -> AcquireReceipt
     needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
@@ -454,7 +666,12 @@ pub fn acquire_checkout(spec: PoolSpec, fingerprint: str, dest_dir: str,
     validate_spec(spec)?
     validate_fingerprint(fingerprint)?
     validate_dir_path(dest_dir)?
-    let key_path = key_dir_path(spec)
+    let dest_parts = try { split_path(dest_dir)? }
+    catch { std.os.Errno { code } => fail classify(code) }
+    let dest_parent = try { directory(dest_parts.parent)? }
+    catch { std.os.Errno { code } => fail classify(code) }
+    defer std.os.DirFd.close_quiet(move dest_parent)
+    check_dest_available(dest_parent, dest_parts.leaf)?
     let chosen: Option<ValidSlot> = .None
     if open_key_dir_optional(spec)? is .Some(key_dir) {
         defer std.os.DirFd.close_quiet(move key_dir)
@@ -471,42 +688,17 @@ pub fn acquire_checkout(spec: PoolSpec, fingerprint: str, dest_dir: str,
                     }
                     if pick { chosen = .Some(move info) }
                 },
-                .Expired(_) | .Broken => {},
+                .Expired(_) | .Broken | .Missing => {},
             }
         }
     }
     if chosen is .Some(slot) {
-        let slot_tree = join_path(join_path(key_path, slot.slot_id), "tree")
-        let outcome = clone_fast_into_dest(slot_tree, dest_dir)?
-        let (method, files_cloned) = match outcome {
-            .Native => ("clonefile", slot.file_count),
-            .Walked(stats) => (
-                cow_method_for_walk(stats, dest_dir),
-                stats.files_cloned_cow + stats.files_copied_fallback,
-            ),
-        }
-        let isolated = verify_tree_isolated(slot_tree, dest_dir)
-        return AcquireReceipt {
-            dest_path: dest_dir.clone(),
-            hit_pool: true,
-            cow_method: method,
-            slot_id: slot.slot_id,
-            isolated,
-            files_cloned,
+        if acquire_from_slot(spec, slot, dest_dir, dest_parent, dest_parts, now_ms)? is .Some(receipt) {
+            return receipt
         }
     }
     validate_dir_path(fallback_source_dir)?
-    let stats = clone_tree_into_dest(fallback_source_dir, dest_dir)?
-    let method = cow_method_for_walk(stats, dest_dir)
-    let isolated = verify_tree_isolated(fallback_source_dir, dest_dir)
-    AcquireReceipt {
-        dest_path: dest_dir.clone(),
-        hit_pool: false,
-        cow_method: method,
-        slot_id: "",
-        isolated,
-        files_cloned: stats.files_cloned_cow + stats.files_copied_fallback,
-    }
+    clone_tree_staged_into_dest(fallback_source_dir, dest_dir, dest_parent, dest_parts)?
 }
 
 /// Clone a build cache or compatible environment tree with verified write isolation
@@ -516,17 +708,13 @@ pub fn clone_cache_isolated(src_cache_dir: str, dest_cache_dir: str) -> AcquireR
 {
     validate_dir_path(src_cache_dir)?
     validate_dir_path(dest_cache_dir)?
-    let stats = clone_tree_into_dest(src_cache_dir, dest_cache_dir)?
-    let method = cow_method_for_walk(stats, dest_cache_dir)
-    let isolated = verify_tree_isolated(src_cache_dir, dest_cache_dir)
-    AcquireReceipt {
-        dest_path: dest_cache_dir.clone(),
-        hit_pool: false,
-        cow_method: method,
-        slot_id: "",
-        isolated,
-        files_cloned: stats.files_cloned_cow + stats.files_copied_fallback,
-    }
+    let dest_parts = try { split_path(dest_cache_dir)? }
+    catch { std.os.Errno { code } => fail classify(code) }
+    let dest_parent = try { directory(dest_parts.parent)? }
+    catch { std.os.Errno { code } => fail classify(code) }
+    defer std.os.DirFd.close_quiet(move dest_parent)
+    check_dest_available(dest_parent, dest_parts.leaf)?
+    clone_tree_staged_into_dest(src_cache_dir, dest_cache_dir, dest_parent, dest_parts)?
 }
 
 /// Inspect pool slot counts without mutating the filesystem.
@@ -541,18 +729,26 @@ pub fn inspect_pool(spec: PoolSpec, now_ms: u64) -> PoolStats
     catch { std.os.Errno { code } => fail classify(code) }
     for name in names {
         if !name.starts_with(SLOT_PREFIX) { continue }
-        stats.total_slots = stats.total_slots + 1
         match inspect_slot_entry(key_dir, name, spec, now_ms) {
-            .Valid(_) => { stats.valid_slots = stats.valid_slots + 1 },
-            .Expired(_) => { stats.expired_slots = stats.expired_slots + 1 },
-            .Broken => {},
+            .Valid(_) => {
+                stats.total_slots = stats.total_slots + 1
+                stats.valid_slots = stats.valid_slots + 1
+            },
+            .Expired(_) => {
+                stats.total_slots = stats.total_slots + 1
+                stats.expired_slots = stats.expired_slots + 1
+            },
+            .Broken => {
+                stats.total_slots = stats.total_slots + 1
+            },
+            .Missing => {},
         }
     }
     stats
 }
 
-/// Remove expired slots, broken or staging leftovers, and oldest slots exceeding
-/// `spec.max_entries`.
+/// Remove expired slots, broken slots, genuinely stale staging leftovers, and
+/// oldest slots exceeding `spec.max_entries`. Unrelated entries are never touched.
 pub fn prune_pool(spec: PoolSpec, now_ms: u64) -> PoolStats
     needs { std.os.Libc, std.sys.Fs } fails { CowError }
 {
@@ -566,19 +762,25 @@ pub fn prune_pool(spec: PoolSpec, now_ms: u64) -> PoolStats
     let valid = Vec.new<ValidSlot>()
     let pruned = 0u64
     for name in names {
+        if name.starts_with(STAGE_PREFIX) {
+            if is_stage_stale(name, spec.ttl_ms, now_ms) {
+                let removed = try { prune_pool_entry(key_dir, name)? }
+                catch { std.os.Errno { code } => fail classify(code) }
+                if removed { pruned = pruned + 1 }
+            }
+            continue
+        }
         if !name.starts_with(SLOT_PREFIX) {
-            try { remove_entry_at(key_dir, name)? }
-            catch { std.os.Errno { code } => fail classify(code) }
-            pruned = pruned + 1
             continue
         }
         match inspect_slot_entry(key_dir, name, spec, now_ms) {
             .Valid(info) => valid.push(move info),
             .Expired(_) | .Broken => {
-                try { remove_entry_at(key_dir, name)? }
+                let removed = try { prune_pool_entry(key_dir, name)? }
                 catch { std.os.Errno { code } => fail classify(code) }
-                pruned = pruned + 1
+                if removed { pruned = pruned + 1 }
             },
+            .Missing => {},
         }
     }
     valid.sort_by(compare_oldest)
@@ -587,9 +789,9 @@ pub fn prune_pool(spec: PoolSpec, now_ms: u64) -> PoolStats
     let idx = 0u64
     while idx < drop_count {
         let victim = valid[idx].slot_id.clone()
-        try { remove_entry_at(key_dir, victim)? }
+        let removed = try { prune_pool_entry(key_dir, victim)? }
         catch { std.os.Errno { code } => fail classify(code) }
-        pruned = pruned + 1
+        if removed { pruned = pruned + 1 }
         idx = idx + 1
     }
     if pruned > 0 {

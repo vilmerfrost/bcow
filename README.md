@@ -7,17 +7,18 @@ calls the native clone and no-replace rename operations.
 ## Link from Blood
 
 For a standalone package, pin a commit from GitHub, keep any existing FFI
-settings, and run `blood pkg lock`. Both the library and the dependency must
-allow `.Fs`. For `clone_file` and `probe_cow_support`, root `caps: [.Fs]`
-is sufficient. Add `.Scheduler` to the root when providing `std.tasks.PoolTasks`
-for tree operations. The dependency needs only `.Fs`.
+settings, and run `blood pkg lock`. Both the consuming package and the `bcow`
+dependency must grant `caps: [.Fs, .Scheduler]` (matching `bcow/package.blood`).
+At call sites, `clone_file` and `probe_cow_support` need only `std.os.Libc`,
+`CowSys`, and `std.sys.Fs`; tree and pool operations also require
+`std.tasks.Tasks` (provided once via `std.tasks.PoolTasks`).
 Set any toolchain pin in the consuming workspace.
 
 ```blood
 deps: [Dep {
     name: "bcow"
     source: .Git { url: "https://github.com/vilmerfrost/bcow.git", rev: "<40-hex-digit commit>" }
-    caps: [.Fs]
+    caps: [.Fs, .Scheduler]
     allow_ffi: true
 }]
 ffi: Ffi {}
@@ -26,7 +27,7 @@ ffi: Ffi {}
 For siblings in the same Blood workspace, use these fields instead.
 
 ```blood
-deps: [Dep { name: "bcow", source: .Path { path: "../bcow" }, caps: [.Fs], allow_ffi: true }]
+deps: [Dep { name: "bcow", source: .Path { path: "../bcow" }, caps: [.Fs, .Scheduler], allow_ffi: true }]
 ffi: Ffi {}
 ```
 
@@ -165,26 +166,40 @@ timestamps and keep package `caps: [.Fs, .Scheduler]` unchanged (no `.Clock`,
 - `PoolSpec { pool_root, cache_key, max_entries, ttl_ms }` scopes slots under
   `<pool_root>/<cache_key>/`. `cache_key` and `slot_id` reject empty strings,
   `.` / `..`, `/`, `\`, NUL, and control characters with `CowError.InvalidPath`.
+  `fingerprint` must be non-empty, `<= 4096` bytes, and free of NUL/CR/LF.
+  `pool_root` and its ancestors are traversed no-follow before creating any
+  directories so symlinked pool roots fail with `CowError.Symlink`.
 - `seed_slot(spec, source_dir, fingerprint, now_ms)` screens `source_dir` into
-  a private `.stage-*` directory via `clone_tree`, writes an atomic, durable
-  `.bcow-slot.meta` manifest with a BLAKE3 `integrity_tag`, syncs the staging
-  directory, and publishes the slot atomically via `CowSys.publish`.
+  a timestamped `.stage-<created_ms>-<pid>-<nonce>` directory via `clone_tree`,
+  writes an atomic, durable `.bcow-slot.meta` manifest with a BLAKE3
+  `integrity_tag`, syncs the staging directory, and publishes the slot
+  atomically via `CowSys.publish`.
 - `acquire_checkout(spec, fingerprint, dest_dir, fallback_source_dir, now_ms)`
   selects the newest verified, non-expired slot matching `(cache_key, fingerprint)`
-  (`now_ms - created_ms <= ttl_ms`). On a hit, it clones `<slot>/tree` via
-  `clone_dir_fast` (`"clonefile"` on APFS, `"ficlone"` on reflink Linux, or
-  `"copy"` fallback); on a miss, it clones `fallback_source_dir` via
-  `clone_tree`. Existing non-empty directories, files, and symlinks at
+  (`now_ms - created_ms <= ttl_ms`). Published slots are reusable immutable
+  snapshots: multiple callers and parallel workers may acquire from the same
+  pool slot concurrently, and each checkout receives an independent isolated
+  tree. Every checkout is staged beside `dest_dir`, verified across all regular
+  files (actual file count matching the slot manifest, `dst.file_id() != src.file_id()`,
+  `dst.nlink <= 1`, and source slot still intact), and atomically published into
+  `dest_dir`. If a pool slot disappears or is pruned mid-clone, staging is
+  cleaned up and `acquire_checkout` falls back cleanly to `fallback_source_dir`
+  (`hit_pool: false`). Existing non-empty directories, files, and symlinks at
   `dest_dir` fail with `CowError.AlreadyExists` untouched; existing empty
-  directories are atomically replaced.
-- `clone_cache_isolated(src_cache_dir, dest_cache_dir)` clones a build cache or
-  virtual environment tree via `clone_tree` (breaking hardlinks and skipping
-  symlinks) and verifies runtime write isolation (`dst.file_id() != src.file_id()`
-  and `dst.nlink <= 1`).
+  directories are atomically replaced without leaving partial files on failure.
+- `clone_cache_isolated(src_cache_dir, dest_cache_dir)` stages a clone of a
+  build cache or virtual environment tree via `clone_tree` (breaking hardlinks
+  and skipping symlinks), verifies runtime write isolation across every cloned
+  file (`dst.file_id() != src.file_id()` and `dst.nlink <= 1`), and publishes
+  it atomically into `dest_cache_dir`.
 - `inspect_pool(spec, now_ms)` reads slot counts without modifying disk.
-- `prune_pool(spec, now_ms)` removes expired slots (`now_ms - created_ms > ttl_ms`),
-  broken or tampered slots, `.stage-*` leftovers, and the oldest valid slots
-  above `max_entries`, returning surviving counts and `pruned_slots`.
+- `prune_pool(spec, now_ms)` only ever touches `slot-*` entries and genuinely
+  stale `.stage-*` leftovers (`now_ms > stage_ms + ttl_ms`, or unparseable; when
+  `ttl_ms == 0`, active stages within a 5000 ms grace window are preserved).
+  Unrelated files and directories inside `<pool_root>/<cache_key>/` are never
+  modified or removed. Pruned entries are atomically renamed to a private
+  `.trash-*` name before recursive removal so concurrent readers never observe
+  a partially deleted slot.
 
 ## Verify
 

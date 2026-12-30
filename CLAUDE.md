@@ -8,9 +8,10 @@ README.md checks on macOS and Linux. Verify the native directory result,
 independent writes, strict fallback and deterministic error order.
 
 Keep `CowSys` a public shareable extern service and preserve
-`caps: [.Fs, .Scheduler]` in `package.blood`. File cloning and probing
-work with `.Fs` alone. Supply `std.tasks.Tasks` separately for `clone_tree`,
-`clone_dir_fast`, `seed_slot`, `acquire_checkout`, and `clone_cache_isolated`.
+`caps: [.Fs, .Scheduler]` in `package.blood` (and in consumer `Dep` snippets).
+`clone_file` and `probe_cow_support` do not require `std.tasks.Tasks` at call
+sites; supply `std.tasks.Tasks` separately for `clone_tree`, `clone_dir_fast`,
+`seed_slot`, `acquire_checkout`, and `clone_cache_isolated`.
 Pool helpers accept caller-supplied `now_ms: u64` timestamps, publish slots
 atomically with BLAKE3-verified `.bcow-slot.meta` manifests, reject unsafe
 keys and non-empty destinations, and verify cross-checkout write isolation.
