@@ -43,7 +43,7 @@ test "strict native clone and independent in-place writes" {
 }
 
 test "tree preserves permissions, skips names and counts logical bytes" {
-    provide { std.sys.Host, std.os.Libc, CowSys } {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcow")?
         defer std.r#test.TempDir.close(move tmp)?
         let src = tmp.join("source")?
@@ -83,7 +83,7 @@ test "tree preserves permissions, skips names and counts logical bytes" {
 }
 
 test "outside symlinks never supply bytes or receive writes" {
-    provide { std.sys.Host, std.os.Libc, CowSys } {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcow")?
         defer std.r#test.TempDir.close(move tmp)?
         let src = tmp.join("src")?
@@ -113,7 +113,7 @@ test "outside symlinks never supply bytes or receive writes" {
 }
 
 test "missing source, existing targets and nested destination are refused" {
-    provide { std.sys.Host, std.os.Libc, CowSys } {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcow")?
         defer std.r#test.TempDir.close(move tmp)?
         let src = tmp.join("source")?
@@ -133,7 +133,7 @@ test "missing source, existing targets and nested destination are refused" {
 }
 
 test "relative exclusion only prunes the specified subtree" {
-    provide { std.sys.Host, std.os.Libc, CowSys } {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcow")?
         defer std.r#test.TempDir.close(move tmp)?
         let src = tmp.join("source")?
@@ -183,7 +183,7 @@ test "only unsupported native errors permit fallback" {
 }
 
 test "directory cursor counts all chunks and unrepresentable names" {
-    provide { std.sys.Host, std.os.Libc, CowSys } {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcow")?
         defer std.r#test.TempDir.close(move tmp)?
         let src = tmp.join("source")?
@@ -209,7 +209,7 @@ test "directory cursor counts all chunks and unrepresentable names" {
 }
 
 test "parallel tree counts nested files, repeated exclusions and hard links" {
-    provide { std.sys.Host, std.os.Libc, CowSys } {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcow")?
         defer std.r#test.TempDir.close(move tmp)?
         let src = tmp.join("source")?
@@ -277,7 +277,7 @@ test "DT_REG skips lookup but the descriptor still rejects links and directories
 }
 
 test "parallel failures follow input order and never replace existing files" {
-    provide { std.sys.Host, std.os.Libc, CowSys } {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcow")?
         defer std.r#test.TempDir.close(move tmp)?
         let dir = directory(tmp.path())?
@@ -296,14 +296,33 @@ test "parallel failures follow input order and never replace existing files" {
     }
 }
 
+test "fast directory clone refuses an existing empty destination in either mode" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = tmp.join("source")?
+        let dst = tmp.join("copy")?
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.write_text("$src/file", "data")?
+        std.sys.Fs.make_dir_all(dst)?
+        let original = std.sys.Fs.stat(dst)?.file_id()
+        assert (try clone_dir_fast(src, dst, false)) is .Err(CowError.AlreadyExists)
+        assert (try clone_dir_fast(src, dst, true)) is .Err(CowError.AlreadyExists)
+        assert std.sys.Fs.stat(dst)?.file_id() == original
+        assert std.sys.Fs.list(dst)?.is_empty()
+    }
+}
+
 @target(os: "macos")
 test "fast directory cross-volume walk preserves strict mode and excludes symlinks" {
-    provide { std.sys.Host, std.os.Libc, CowSys } {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcow")?
         defer std.r#test.TempDir.close(move tmp)?
         let src = "/usr/share/dict"
         let dst = tmp.join("copy")?
-        assert (try clone_dir_fast(src, tmp.join("strict")?, false)) is .Err(CowError.Unsupported)
+        let strict = tmp.join("strict")?
+        assert (try clone_dir_fast(src, strict, false)) is .Err(CowError.Unsupported)
+        assert !std.sys.Fs.exists(strict)?
         let mode = clone_dir_fast(src, dst, true)?
         let .Walked(stats) = mode else { assert false; return }
         assert stats.files_copied_fallback > 0 && stats.files_cloned_cow == 0
@@ -315,7 +334,7 @@ test "fast directory cross-volume walk preserves strict mode and excludes symlin
 
 @target(os: "linux")
 test "fast directory walk on Linux copies bytes across filesystems" {
-    provide { std.sys.Host, std.os.Libc, CowSys } {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcow")?
         defer std.r#test.TempDir.close(move tmp)?
         if !std.sys.Fs.exists("/dev/shm")? { return }
@@ -333,7 +352,7 @@ test "fast directory walk on Linux copies bytes across filesystems" {
 }
 
 test "fast directory clone selects the platform path and isolates in-place writes" {
-    provide { std.sys.Host, std.os.Libc, CowSys } {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcow")?
         defer std.r#test.TempDir.close(move tmp)?
         let src = tmp.join("source")?
@@ -374,7 +393,7 @@ test "fast directory clone selects the platform path and isolates in-place write
 }
 
 test "fast directory clone rejects aliases, links and descendants" {
-    provide { std.sys.Host, std.os.Libc, CowSys } {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcow")?
         defer std.r#test.TempDir.close(move tmp)?
         let src = tmp.join("source")?

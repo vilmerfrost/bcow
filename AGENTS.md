@@ -11,8 +11,13 @@ bindings. Keep each function at or below 450 lines. Supply `std.sys.Host`
 only in test blocks in this library. Keep the public effect rows explicit.
 
 Preserve no-follow traversal, exclusive publication and strict native mode.
-Keep the scheduler at the program or test boundary through the `CowSys`
-bundle. Keep `clone_dir_fast` opt-in for trusted, immutable trees. Never
+Keep `CowSys` a public shareable extern service. File clones and probes
+need only `.Fs` in the caller's caps. Only `clone_tree` and `clone_dir_fast`
+require `std.tasks.Tasks` in the public API. Provide a scheduler once at
+the program or test boundary. Return native `EEXIST` and reject strict
+`EXDEV` before walking. Normalize macOS `EOPNOTSUPP` to `ENOTSUP` for
+clones and publication. Keep `<stdio.h>` in the macOS branch.
+Keep `clone_dir_fast` opt-in for trusted, immutable trees. Never
 select it from `clone_tree`, even when the exclusion set is empty.
 Keep the open-file type check for `DT_REG` and fold parallel results in
 sorted name order. Check APFS and Linux with the README commands.

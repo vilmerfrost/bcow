@@ -6,9 +6,9 @@
 #endif
 
 #include <errno.h>
-#include <stdio.h>
 
 #ifdef __APPLE__
+#include <stdio.h>
 #include <sys/clonefile.h>
 
 int bcow_clone_dir_at(int src, int parent, const char *name) {
@@ -24,7 +24,9 @@ int bcow_fclonefileat(int src, int parent, const char *name) {
 }
 
 int bcow_publish(int parent, const char *temp, const char *name) {
-    return renameatx_np(parent, temp, parent, name, RENAME_EXCL);
+    int rc = renameatx_np(parent, temp, parent, name, RENAME_EXCL);
+    if (rc < 0 && errno == EOPNOTSUPP) errno = ENOTSUP;
+    return rc;
 }
 #elif defined(__linux__)
 #include <linux/fs.h>

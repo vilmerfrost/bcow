@@ -8,8 +8,9 @@ calls the native clone and no-replace rename operations.
 
 For a standalone package, pin a commit from GitHub, keep any existing FFI
 settings, and run `blood pkg lock`. Both the library and the dependency must
-allow `.Fs`. If the consuming application limits its own capabilities, include
-`.Fs` and `.Scheduler` in its root `caps`. The dependency needs only `.Fs`.
+allow `.Fs`. For `clone_file` and `probe_cow_support`, root `caps: [.Fs]`
+is sufficient. Add `.Scheduler` to the root when providing `std.tasks.PoolTasks`
+for tree operations. The dependency needs only `.Fs`.
 Set any toolchain pin in the consuming workspace.
 
 ```blood
@@ -34,17 +35,16 @@ program or test boundary. The filesystem layer supplies temporary names.
 All file operations use real OS descriptors, even if a virtual filesystem layer
 is installed.
 
-`clone_file` and `clone_tree` retain their signatures. In 0.2.0, `CowSys`
-bundles `CowNative` (the raw syscall service) and `std.tasks.PoolTasks`.
-If the same scope already supplies a task scheduler, provide `bcow.CowNative`
-alongside that scheduler instead of adding a second pool. Use `bcow.CowNative`
-for direct syscall bindings.
+`bcow.CowSys` is a shareable extern service. It exposes `clone_at` and
+`clone_dir_at` on macOS, `reflink` on Linux, and `publish` on both.
+`clone_tree` and `clone_dir_fast` also need `std.tasks.Tasks` for the walker.
+Use your existing provider or supply `std.tasks.PoolTasks` once as shown below.
 
 ```blood
 namespace demo
 
 pub fn main() fails { bcow.CowError } {
-    provide { std.sys.Host, std.os.Libc, bcow.CowSys } {
+    provide { std.sys.Host, std.os.Libc, bcow.CowSys, std.tasks.PoolTasks } {
         let result = bcow.clone_tree("source", "snapshot", [".git", ".env"], true)?
         std.sys.Stdio.eprintln("cloned=${result.files_cloned_cow} copied=${result.files_copied_fallback}")
     }
@@ -60,10 +60,10 @@ pub fn clone_file(src: str, dst: str, allow_fallback: bool) -> CloneMode
     needs { std.os.Libc, CowSys, std.sys.Fs } fails { CowError }
 
 pub fn clone_tree(src_dir: str, dst_dir: str, skip_names: Vec<str>, allow_fallback: bool) -> CloneResult
-    needs { std.os.Libc, CowSys, std.sys.Fs } fails { CowError }
+    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
 
 pub fn clone_dir_fast(src_dir: str, dst_dir: str, allow_fallback: bool) -> DirClone
-    needs { std.os.Libc, CowSys, std.sys.Fs } fails { CowError }
+    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
 
 pub fn probe_cow_support(dir: str) -> bool needs { std.os.Libc, CowSys, std.sys.Fs }
 ```
@@ -98,9 +98,11 @@ walk or per-entry count. [Apple describes directory cloning](https://github.com/
 as cloning each entry and discourages it for general use. Kernel work can
 grow with tree size.
 
-Linux always uses the same walker as `clone_tree`. On macOS a cross-device,
-unsupported, missing-syscall or destination-exists error selects that walker
-with the same open directories. Existing targets still raise `AlreadyExists`.
+Linux uses the same walker as `clone_tree`. On macOS, a native `EEXIST`
+immediately raises `AlreadyExists`. A native `EXDEV` with fallback disabled
+raises `Unsupported` before the walker can create the destination. With
+fallback enabled, a cross-volume clone uses the walker. An unsupported or
+missing directory syscall also selects the walker with the same open directories.
 `DirClone.Walked(result)` carries the usual `CloneResult`. In either API,
 `allow_fallback` controls byte copies. Set it to `false` to require native
 clones for every file even if the directory operation is unavailable.

@@ -19,10 +19,8 @@ pub struct CloneResult {
 @derive(Copy, Eq, Show)
 pub enum DirClone { Native, Walked(CloneResult) }
 
-/// Wire the native operations and task pool at the existing caller boundary.
-pub layer CowSys = { CowNative, std.tasks.PoolTasks }
-
-pub shareable extern service CowNative {
+/// Native clone and publication calls. Tree callers supply their own scheduler.
+pub shareable extern service CowSys {
     @target(os: "macos")
     fn clone_dir_at(src: i32, parent: i32, name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "bcow_clone_dir_at";
     @target(os: "macos")
@@ -102,11 +100,11 @@ priv fn fallback(code: i32, allowed: bool) -> CloneMode fails { std.os.Errno } {
 }
 
 priv fn fill(src: std.os.Fd, dst: std.os.Fd, allow_fallback: bool) -> CloneMode
-    needs { std.os.Libc, CowNative } fails { std.os.Errno }
+    needs { std.os.Libc, CowSys } fails { std.os.Errno }
 {
     if std.os.target() is .Linux {
         let mode = try {
-            let _ = CowNative.reflink(src.borrow().raw_fd(), dst.borrow().raw_fd())?
+            let _ = CowSys.reflink(src.borrow().raw_fd(), dst.borrow().raw_fd())?
             CloneMode.NativeCow
         } catch { std.os.Errno { code } => fallback(code, allow_fallback)? }
         if mode is .NativeCow { return mode }
@@ -117,7 +115,7 @@ priv fn fill(src: std.os.Fd, dst: std.os.Fd, allow_fallback: bool) -> CloneMode
 
 // Close before publication so a late write error leaves no visible result.
 priv fn staged(src: std.os.Fd, dir: std.os.DirFd, name: str, perms: u32, allow_fallback: bool) -> CloneMode
-    needs { std.os.Libc, CowNative, std.sys.Fs } fails { std.os.Errno }
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno }
 {
     let temp = fresh_name()
     let dst = create(dir, temp)?
@@ -130,7 +128,7 @@ priv fn staged(src: std.os.Fd, dir: std.os.DirFd, name: str, perms: u32, allow_f
     }
     try {
         provide { std.mem.Arena } {
-            let _ = CowNative.publish(dir.raw_fd(), c_name(temp)?, c_name(name)?)?
+            let _ = CowSys.publish(dir.raw_fd(), c_name(temp)?, c_name(name)?)?
         }
     } catch {
         std.os.Errno { code } => {
@@ -146,7 +144,7 @@ priv fn staged(src: std.os.Fd, dir: std.os.DirFd, name: str, perms: u32, allow_f
 }
 
 priv fn clone_at(from: std.os.DirFd, source: str, to: std.os.DirFd, name: str, allow_fallback: bool) -> (CloneMode, u64)
-    needs { std.os.Libc, CowNative, std.sys.Fs } fails { std.os.Errno }
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno }
 {
     let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
     let src = from.open_at_bytes(source, flags, 0u32)?
@@ -156,7 +154,7 @@ priv fn clone_at(from: std.os.DirFd, source: str, to: std.os.DirFd, name: str, a
     if std.os.target() is .MacOs {
         let mode = try {
             provide { std.mem.Arena } {
-                let _ = CowNative.clone_at(src.borrow().raw_fd(), to.raw_fd(), c_name(name)?)?
+                let _ = CowSys.clone_at(src.borrow().raw_fd(), to.raw_fd(), c_name(name)?)?
             }
             CloneMode.NativeCow
         } catch { std.os.Errno { code } => fallback(code, allow_fallback)? }
@@ -208,7 +206,7 @@ priv fn entry_kind(src: std.os.DirFd, name: str, dtype: u8) -> std.sys.FileKind
 
 priv fn clone_files(src: std.os.DirFd, dst: std.os.DirFd, files: Vec<str>,
     allow_fallback: bool, mut result: CloneResult)
-    needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno }
+    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { std.os.Errno }
 {
     if files.is_empty() { return }
     // par_map joins before either directory closes and returns in input order.
@@ -228,7 +226,7 @@ priv fn clone_files(src: std.os.DirFd, dst: std.os.DirFd, files: Vec<str>,
 
 priv fn walk(src: std.os.DirFd, parent: std.os.DirFd, name: str, prefix: str,
     skip_names: Set<str>, allow_fallback: bool, mut result: CloneResult)
-    needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno }
+    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { std.os.Errno }
 {
     let source = metadata(src, ".")?
     parent.mkdir_at_bytes(name, 448u32)?
@@ -290,7 +288,7 @@ priv fn with_roots<T>(src_dir: str, dst_dir: str,
 }
 
 priv fn walk_tree(src: std.os.DirFd, parent: std.os.DirFd, name: str, excluded: Set<str>,
-    allow_fallback: bool) -> CloneResult needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno }
+    allow_fallback: bool) -> CloneResult needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { std.os.Errno }
 {
     let result = CloneResult { files_cloned_cow: 0, files_copied_fallback: 0, dirs_created: 0,
         bytes_logical: 0, skipped: 0 }
@@ -300,7 +298,7 @@ priv fn walk_tree(src: std.os.DirFd, parent: std.os.DirFd, name: str, excluded: 
 
 /// Create a fresh tree. Counts include the new root and one skip per excluded subtree.
 pub fn clone_tree(src_dir: str, dst_dir: str, skip_names: Vec<str>, allow_fallback: bool) -> CloneResult
-    needs { std.os.Libc, CowSys, std.sys.Fs } fails { CowError }
+    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
 {
     let excluded = Set.new<str>()
     for item in skip_names { let _ = excluded.insert(item.clone()) }
@@ -309,7 +307,7 @@ pub fn clone_tree(src_dir: str, dst_dir: str, skip_names: Vec<str>, allow_fallba
     }?
 }
 
-priv fn probe(dir: str) -> bool needs { std.os.Libc, CowNative, std.sys.Fs } fails { std.os.Errno } {
+priv fn probe(dir: str) -> bool needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno } {
     let parent = directory(dir)?
     defer std.os.DirFd.close_quiet(move parent)
     let src = fresh_name()
@@ -328,15 +326,19 @@ priv fn probe(dir: str) -> bool needs { std.os.Libc, CowNative, std.sys.Fs } fai
 /// Clone a trusted, immutable tree without filters. Native cloning can retain
 /// symlinks and special entries. Use clone_tree when entries need screening.
 pub fn clone_dir_fast(src_dir: str, dst_dir: str, allow_fallback: bool) -> DirClone
-    needs { std.os.Libc, CowSys, std.sys.Fs } fails { CowError }
+    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
 {
     with_roots(src_dir, dst_dir) { src, parent, name =>
         if std.os.target() is .MacOs {
             provide { std.mem.Arena } {
-                match try { CowNative.clone_dir_at(src.raw_fd(), parent.raw_fd(), c_name(name)?)? } {
+                match try { CowSys.clone_dir_at(src.raw_fd(), parent.raw_fd(), c_name(name)?)? } {
                     .Ok(_) => return .Ok(DirClone.Native),
                     .Err(e) => {
-                        if !unsupported(e.code) && e.code != std.os.EEXIST { return .Err(e) }
+                        if e.code == std.os.EEXIST { return .Err(e) }
+                        if e.code == std.os.EXDEV && !allow_fallback {
+                            return .Err(std.os.Errno { code: std.os.ENOTSUP })
+                        }
+                        if !unsupported(e.code) { return .Err(e) }
                     },
                 }
             }
