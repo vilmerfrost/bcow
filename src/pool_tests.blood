@@ -1,0 +1,342 @@
+namespace bcow
+
+priv fn chmod_path(path: str, mode: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(path, std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC, 0u32)?
+    defer std.os.close_quiet(move fd)
+    std.os.fchmod(fd.borrow().raw_fd(), mode)?
+}
+
+test "pool cross-checkout isolation keeps slot, sibling and source byte-identical" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-pool")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = tmp.join("src")?
+        let pool_root = tmp.join("pool")?
+        std.sys.Fs.make_dir_all("$src/sub/deep")?
+        std.sys.write_text("$src/hello.txt", "original-hello")?
+        std.sys.write_text("$src/append.txt", "line1\n")?
+        std.sys.write_text("$src/sub/delete_me.txt", "stay-in-b")?
+        std.sys.write_text("$src/sub/deep/tool.sh", "#!/bin/sh\necho ok\n")?
+        chmod_path("$src/sub/deep/tool.sh", 493u32)?
+
+        let spec = PoolSpec {
+            pool_root: pool_root.clone(),
+            cache_key: "repo-main",
+            max_entries: 4,
+            ttl_ms: 60000,
+        }
+        let slot = seed_slot(spec, src, "fp-abc123", 1000)?
+        assert slot.cache_key == "repo-main"
+        assert slot.fingerprint == "fp-abc123"
+        assert slot.created_ms == 1000
+        assert std.sys.Fs.exists("${slot.path}/.bcow-slot.meta")?
+
+        let dst_a = tmp.join("checkout-a")?
+        let dst_b = tmp.join("checkout-b")?
+        let rec_a = acquire_checkout(spec, "fp-abc123", dst_a, src, 1100)?
+        let rec_b = acquire_checkout(spec, "fp-abc123", dst_b, src, 1200)?
+        assert rec_a.hit_pool && rec_b.hit_pool
+        assert rec_a.slot_id == slot.slot_id
+        assert rec_b.slot_id == slot.slot_id
+        assert rec_a.isolated && rec_b.isolated
+        assert rec_a.files_cloned == 4 && rec_b.files_cloned == 4
+        if std.os.target() is .MacOs {
+            assert rec_a.cow_method == "clonefile"
+            assert rec_b.cow_method == "clonefile"
+        } else {
+            assert rec_a.cow_method == "ficlone" || rec_a.cow_method == "copy"
+        }
+
+        // In-place overwrite, append, delete, chmod, and file creation in checkout A.
+        let fd_a = std.sys.Fs.open("$dst_a/hello.txt", .ReadWrite)?
+        defer std.sys.Fs.close(move fd_a)?
+        assert std.sys.Fs.write_at(fd_a, 0, b"MUTATED!")? == 8
+        let prev = std.sys.Fs.read_text("$dst_a/append.txt")?
+        std.sys.write_text("$dst_a/append.txt", "${prev}line2\n")?
+        std.sys.Fs.remove("$dst_a/sub/delete_me.txt")?
+        chmod_path("$dst_a/sub/deep/tool.sh", 384u32)?
+        std.sys.write_text("$dst_a/extra.txt", "only-in-a")?
+
+        // Checkout B, the pool slot, and the original source must be completely untouched.
+        assert std.sys.Fs.read_text("$dst_b/hello.txt")? == "original-hello"
+        assert std.sys.Fs.read_text("$dst_b/append.txt")? == "line1\n"
+        assert std.sys.Fs.read_text("$dst_b/sub/delete_me.txt")? == "stay-in-b"
+        assert (std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$dst_b/sub/deep/tool.sh"))?.mode & 511u16) == 493u16
+        assert !std.sys.Fs.exists("$dst_b/extra.txt")?
+
+        assert std.sys.Fs.read_text("${slot.path}/tree/hello.txt")? == "original-hello"
+        assert std.sys.Fs.read_text("${slot.path}/tree/sub/delete_me.txt")? == "stay-in-b"
+        assert std.sys.Fs.read_text("$src/hello.txt")? == "original-hello"
+        assert std.sys.Fs.read_text("$src/append.txt")? == "line1\n"
+        assert std.sys.Fs.read_text("$src/sub/delete_me.txt")? == "stay-in-b"
+        assert (std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$src/sub/deep/tool.sh"))?.mode & 511u16) == 493u16
+    }
+}
+
+test "clone_cache_isolated breaks hardlinks and isolates concurrent cache edits" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-cache")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = tmp.join("build-cache")?
+        std.sys.Fs.make_dir_all("$src/obj")?
+        std.sys.write_text("$src/obj/core.o", "elf-bytes-v1")?
+        std.sys.write_text("$src/manifest.json", "{\"v\":1}")?
+        let dir = directory(src)?
+        defer std.os.DirFd.close_quiet(move dir)
+        dir.link_at_bytes("obj/core.o", dir, "obj/core-hardlink.o", 0)?
+
+        let cache_a = tmp.join("cache-a")?
+        let cache_b = tmp.join("cache-b")?
+        let rec_a = clone_cache_isolated(src, cache_a)?
+        let rec_b = clone_cache_isolated(src, cache_b)?
+        assert !rec_a.hit_pool && !rec_b.hit_pool
+        assert rec_a.slot_id == "" && rec_b.slot_id == ""
+        assert rec_a.isolated && rec_b.isolated
+        assert rec_a.files_cloned == 3 && rec_b.files_cloned == 3
+
+        let st_src = std.sys.Fs.lstat("$src/obj/core.o")?
+        let st_a = std.sys.Fs.lstat("$cache_a/obj/core.o")?
+        let st_a_hl = std.sys.Fs.lstat("$cache_a/obj/core-hardlink.o")?
+        let st_b = std.sys.Fs.lstat("$cache_b/obj/core.o")?
+        assert st_a.file_id() != st_src.file_id()
+        assert st_a.file_id() != st_b.file_id()
+        assert st_a.file_id() != st_a_hl.file_id()
+        assert st_a.nlink == 1 && st_a_hl.nlink == 1 && st_b.nlink == 1
+
+        let fd = std.sys.Fs.open("$cache_a/obj/core.o", .ReadWrite)?
+        defer std.sys.Fs.close(move fd)?
+        assert std.sys.Fs.write_at(fd, 0, b"CORRUPTED!!!")? == 12
+        std.sys.Fs.remove("$cache_a/manifest.json")?
+
+        assert std.sys.Fs.read_text("$src/obj/core.o")? == "elf-bytes-v1"
+        assert std.sys.Fs.read_text("$src/obj/core-hardlink.o")? == "elf-bytes-v1"
+        assert std.sys.Fs.read_text("$cache_a/obj/core-hardlink.o")? == "elf-bytes-v1"
+        assert std.sys.Fs.read_text("$cache_b/obj/core.o")? == "elf-bytes-v1"
+        assert std.sys.Fs.read_text("$cache_b/manifest.json")? == "{\"v\":1}"
+    }
+}
+
+test "fingerprint mismatch, expiry, broken leftovers and max_entries pruning" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-ttl")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src1 = tmp.join("src1")?
+        let src2 = tmp.join("src2")?
+        let src3 = tmp.join("src3")?
+        let src4 = tmp.join("src4")?
+        let fallback_src = tmp.join("fallback")?
+        std.sys.Fs.make_dir_all("$src1/ro")?
+        std.sys.write_text("$src1/ro/tag.txt", "slot-1")?
+        chmod_path("$src1/ro", 365u32)?
+        std.sys.Fs.make_dir_all(src2)?
+        std.sys.write_text("$src2/tag.txt", "slot-2")?
+        std.sys.Fs.make_dir_all(src3)?
+        std.sys.write_text("$src3/tag.txt", "slot-3")?
+        std.sys.Fs.make_dir_all(src4)?
+        std.sys.write_text("$src4/tag.txt", "slot-4")?
+        std.sys.Fs.make_dir_all(fallback_src)?
+        std.sys.write_text("$fallback_src/tag.txt", "from-fallback")?
+
+        let pool_root = tmp.join("pool")?
+        let spec = PoolSpec {
+            pool_root: pool_root.clone(),
+            cache_key: "worktrees",
+            max_entries: 2,
+            ttl_ms: 1500,
+        }
+
+        // Empty pool inspect and miss before pool_root exists.
+        let empty_stats = inspect_pool(spec, 1000)?
+        assert empty_stats == PoolStats { total_slots: 0, valid_slots: 0, expired_slots: 0, pruned_slots: 0 }
+        let miss_early = acquire_checkout(spec, "fp-none", tmp.join("miss-early")?, fallback_src, 1000)?
+        assert !miss_early.hit_pool && miss_early.isolated && miss_early.files_cloned == 1
+        assert !std.sys.Fs.exists(pool_root)?
+
+        let _ = seed_slot(spec, src1, "fp-1", 1000)?
+        let _ = seed_slot(spec, src2, "fp-2", 2000)?
+        let _ = seed_slot(spec, src3, "fp-3", 3000)?
+
+        // Restore write bit on src1/ro so TempDir cleanup always succeeds cleanly.
+        chmod_path("$src1/ro", 448u32)?
+
+        // Exact TTL boundary (2500 - 1000 == 1500): still valid.
+        let at_edge = inspect_pool(spec, 2500)?
+        assert at_edge == PoolStats { total_slots: 3, valid_slots: 3, expired_slots: 0, pruned_slots: 0 }
+
+        // Past TTL boundary (2501 - 1000 == 1501 > 1500): fp-1 expired and must miss pool.
+        let past_edge = inspect_pool(spec, 2501)?
+        assert past_edge == PoolStats { total_slots: 3, valid_slots: 2, expired_slots: 1, pruned_slots: 0 }
+
+        let expired_miss = acquire_checkout(spec, "fp-1", tmp.join("expired-dst")?, fallback_src, 2501)?
+        assert !expired_miss.hit_pool
+        assert std.sys.Fs.read_text("${tmp.path()}/expired-dst/tag.txt")? == "from-fallback"
+
+        // Stale/wrong fingerprint must miss pool.
+        let fp_miss = acquire_checkout(spec, "fp-unknown", tmp.join("fp-miss-dst")?, fallback_src, 2501)?
+        assert !fp_miss.hit_pool
+        assert std.sys.Fs.read_text("${tmp.path()}/fp-miss-dst/tag.txt")? == "from-fallback"
+
+        // Plant a staging leftover and a broken slot, plus a 4th valid slot.
+        let key_dir = "$pool_root/worktrees"
+        std.sys.Fs.make_dir_all("$key_dir/.stage-stale-1/tree")?
+        std.sys.write_text("$key_dir/.stage-stale-1/tree/junk", "x")?
+        std.sys.Fs.make_dir_all("$key_dir/slot-corrupt/tree")?
+        std.sys.write_text("$key_dir/slot-corrupt/.bcow-slot.meta", "{not-json")?
+        let slot4 = seed_slot(spec, src4, "fp-4", 3500)?
+
+        // At now_ms = 3400: fp-1 is expired (3400 - 1000 > 1500), fp-2/fp-3/fp-4 are valid (3 > max_entries 2).
+        // Prune must drop: expired fp-1 (with read-only subdir), staging leftover, corrupt slot, and oldest valid fp-2.
+        let pruned = prune_pool(spec, 3400)?
+        assert pruned == PoolStats { total_slots: 2, valid_slots: 2, expired_slots: 0, pruned_slots: 4 }
+
+        let after = inspect_pool(spec, 3400)?
+        assert after == PoolStats { total_slots: 2, valid_slots: 2, expired_slots: 0, pruned_slots: 0 }
+
+        // fp-2 was evicted by max_entries; fp-3 and fp-4 still hit pool.
+        let hit2 = acquire_checkout(spec, "fp-2", tmp.join("after-fp2")?, fallback_src, 3400)?
+        assert !hit2.hit_pool
+        let hit3 = acquire_checkout(spec, "fp-3", tmp.join("after-fp3")?, fallback_src, 3400)?
+        assert hit3.hit_pool
+        assert std.sys.Fs.read_text("${tmp.path()}/after-fp3/tag.txt")? == "slot-3"
+        let hit4 = acquire_checkout(spec, "fp-4", tmp.join("after-fp4")?, fallback_src, 3400)?
+        assert hit4.hit_pool && hit4.slot_id == slot4.slot_id
+        assert std.sys.Fs.read_text("${tmp.path()}/after-fp4/tag.txt")? == "slot-4"
+    }
+}
+
+test "tampered slot manifest and newest-slot selection are enforced" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-tamper")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src_old = tmp.join("old")?
+        let src_new = tmp.join("new")?
+        let fallback_src = tmp.join("fallback")?
+        std.sys.Fs.make_dir_all(src_old)?
+        std.sys.Fs.make_dir_all(src_new)?
+        std.sys.Fs.make_dir_all(fallback_src)?
+        std.sys.write_text("$src_old/ver.txt", "v1")?
+        std.sys.write_text("$src_new/ver.txt", "v2")?
+        std.sys.write_text("$fallback_src/ver.txt", "fb")?
+
+        let spec = PoolSpec {
+            pool_root: tmp.join("pool")?,
+            cache_key: "app",
+            max_entries: 4,
+            ttl_ms: 60000,
+        }
+        let s1 = seed_slot(spec, src_old, "fp-same", 1000)?
+        let s2 = seed_slot(spec, src_new, "fp-same", 2000)?
+
+        // Acquire must pick the newest matching slot (s2).
+        let pick_new = acquire_checkout(spec, "fp-same", tmp.join("pick-new")?, fallback_src, 2100)?
+        assert pick_new.hit_pool && pick_new.slot_id == s2.slot_id
+        assert std.sys.Fs.read_text("${tmp.path()}/pick-new/ver.txt")? == "v2"
+
+        // Tamper with s2's manifest (wrong integrity_tag) and s1's manifest (traversal slot_id).
+        let tampered_s2 = std.sys.Fs.read_text("${s2.path}/.bcow-slot.meta")?.replace("\"fp-same\"", "\"fp-forged\"")
+        std.sys.write_text("${s2.path}/.bcow-slot.meta", tampered_s2)?
+        let tampered_s1 = std.sys.Fs.read_text("${s1.path}/.bcow-slot.meta")?.replace(s1.slot_id, "../escape")
+        std.sys.write_text("${s1.path}/.bcow-slot.meta", tampered_s1)?
+
+        // Neither tampered slot may hit the pool.
+        let miss = acquire_checkout(spec, "fp-same", tmp.join("after-tamper")?, fallback_src, 2200)?
+        assert !miss.hit_pool
+        assert std.sys.Fs.read_text("${tmp.path()}/after-tamper/ver.txt")? == "fb"
+
+        let stats = prune_pool(spec, 2200)?
+        assert stats == PoolStats { total_slots: 0, valid_slots: 0, expired_slots: 0, pruned_slots: 2 }
+    }
+}
+
+test "path traversal keys and non-empty destinations are refused" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-reject")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = tmp.join("src")?
+        let pool_root = tmp.join("pool")?
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.write_text("$src/data.txt", "ok")?
+
+        let bad_keys = ["", ".", "..", "../escape", "a/b", "a\\b", "bad\0key", "x..y"]
+        for key in bad_keys {
+            let bad = PoolSpec { pool_root: pool_root.clone(), cache_key: key.clone(), max_entries: 2, ttl_ms: 1000 }
+            assert (try seed_slot(bad, src, "fp", 1000)) is .Err(CowError.InvalidPath)
+            assert (try acquire_checkout(bad, "fp", tmp.join("out")?, src, 1000)) is .Err(CowError.InvalidPath)
+            assert (try inspect_pool(bad, 1000)) is .Err(CowError.InvalidPath)
+            assert (try prune_pool(bad, 1000)) is .Err(CowError.InvalidPath)
+        }
+
+        let bad_root = PoolSpec { pool_root: "${tmp.path()}/../escape", cache_key: "ok", max_entries: 2, ttl_ms: 1000 }
+        assert (try seed_slot(bad_root, src, "fp", 1000)) is .Err(CowError.InvalidPath)
+        assert (try acquire_checkout(bad_root, "fp", tmp.join("out")?, src, 1000)) is .Err(CowError.InvalidPath)
+
+        let spec = PoolSpec { pool_root: pool_root.clone(), cache_key: "safe-key", max_entries: 2, ttl_ms: 60000 }
+        assert (try seed_slot(spec, src, "", 1000)) is .Err(CowError.InvalidPath)
+        assert (try seed_slot(spec, src, "bad\nfp", 1000)) is .Err(CowError.InvalidPath)
+        let _ = seed_slot(spec, src, "fp-ok", 1000)?
+
+        // Existing non-empty dest_dir must be refused on pool hit, pool miss, and clone_cache_isolated.
+        let non_empty = tmp.join("non-empty")?
+        std.sys.Fs.make_dir_all(non_empty)?
+        std.sys.write_text("$non_empty/keep.txt", "precious")?
+        assert (try acquire_checkout(spec, "fp-ok", non_empty, src, 1100)) is .Err(CowError.AlreadyExists)
+        assert (try acquire_checkout(spec, "fp-miss", non_empty, src, 1100)) is .Err(CowError.AlreadyExists)
+        assert (try clone_cache_isolated(src, non_empty)) is .Err(CowError.AlreadyExists)
+        assert std.sys.Fs.read_text("$non_empty/keep.txt")? == "precious"
+
+        // Existing regular file or symlink at dest_dir must also be refused untouched.
+        let existing_file = tmp.join("existing-file")?
+        std.sys.write_text(existing_file, "file-keep")?
+        assert (try acquire_checkout(spec, "fp-ok", existing_file, src, 1100)) is .Err(CowError.AlreadyExists)
+        assert std.sys.Fs.read_text(existing_file)? == "file-keep"
+
+        let existing_link = tmp.join("existing-link")?
+        std.sys.Fs.symlink(non_empty, existing_link)?
+        assert (try acquire_checkout(spec, "fp-ok", existing_link, src, 1100)) is .Err(CowError.AlreadyExists)
+        assert std.sys.Fs.read_link(existing_link)? == non_empty
+
+        // Existing empty directory at dest_dir is accepted cleanly.
+        let empty_dir = tmp.join("empty-dir")?
+        std.sys.Fs.make_dir_all(empty_dir)?
+        let ok_rec = acquire_checkout(spec, "fp-ok", empty_dir, src, 1100)?
+        assert ok_rec.hit_pool && ok_rec.isolated && ok_rec.files_cloned == 1
+        assert std.sys.Fs.read_text("$empty_dir/data.txt")? == "ok"
+    }
+}
+
+test "seeding and acquiring a 100-file tree completes under 250 ms" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-speed")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = tmp.join("tree100")?
+        let payload = "0123456789abcdef"
+        for _ in 0..6 { payload = "$payload$payload" }
+        for d in 0..5 {
+            std.sys.Fs.make_dir_all("$src/pkg-$d")?
+            for f in 0..20 {
+                std.sys.write_text("$src/pkg-$d/mod-$f.txt", "$d-$f-$payload")?
+            }
+        }
+        let spec = PoolSpec {
+            pool_root: tmp.join("pool")?,
+            cache_key: "bench-100",
+            max_entries: 4,
+            ttl_ms: 60000,
+        }
+        let dest = tmp.join("checkout-100")?
+        let total_timer = std.time.Timer.start()
+        let seed_timer = std.time.Timer.start()
+        let slot = seed_slot(spec, src, "fp-100", 5000)?
+        let seed_ms = seed_timer.elapsed_ms()
+        let acq_timer = std.time.Timer.start()
+        let receipt = acquire_checkout(spec, "fp-100", dest, src, 5010)?
+        let acq_ms = acq_timer.elapsed_ms()
+        let total_ms = total_timer.elapsed_ms()
+        std.sys.Stdio.eprintln("pool 100-file bench: seed_ms=$seed_ms acquire_ms=$acq_ms total_ms=$total_ms method=${receipt.cow_method} files=${receipt.files_cloned}")
+        assert receipt.hit_pool && receipt.isolated
+        assert receipt.slot_id == slot.slot_id
+        assert receipt.files_cloned == 100
+        assert std.sys.Fs.read_text("$dest/pkg-4/mod-19.txt")? == "4-19-$payload"
+        assert total_ms < 250
+    }
+}

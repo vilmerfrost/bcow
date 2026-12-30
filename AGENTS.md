@@ -20,8 +20,16 @@ clones and publication. Keep `<stdio.h>` in the macOS branch.
 Keep `clone_dir_fast` opt-in for trusted, immutable trees. Never
 select it from `clone_tree`, even when the exclusion set is empty.
 Keep the open-file type check for `DT_REG` and fold parallel results in
-sorted name order. Check APFS and Linux with the README commands.
+sorted name order. Keep `caps: [.Fs, .Scheduler]` strict in `package.blood`:
+pool helpers in `src/pool.blood` accept caller-supplied `now_ms: u64`
+timestamps rather than requiring `.Clock`, `.Env`, or `.Process`.
+Keep `.bcow-slot.meta` writes durable with BLAKE3 `integrity_tag` validation,
+reject traversal in `cache_key`, `slot_id`, and directory paths, refuse
+existing non-empty `dest_dir` targets, and verify cross-checkout write
+isolation (`file_id` and `nlink <= 1`).
+Check APFS and Linux with the README commands.
 Update the README and relevant tests with every behavior or API change.
 Keep local paths, private names and credentials out of tracked files.
 Run the verification commands in README.md directly. Require zero lint
-findings and zero scan hazards. Check the native counters on APFS.
+findings (`blood lint`, `blint --pack blood`, `blint --pack docs`) and zero
+scan hazards (`bsynth`). Check the native counters on APFS.

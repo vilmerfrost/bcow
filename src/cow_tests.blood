@@ -75,7 +75,7 @@ test "tree preserves permissions, skips names and counts logical bytes" {
         assert !std.sys.Fs.exists("$dst/.git")?
         assert !std.sys.Fs.exists("$dst/bin/.env")?
         assert std.sys.Fs.read_text("$dst/bin/run")? == script
-        assert (std.sys.Fs.stat("$dst/bin/run")?.mode & 511u16) == 493u16
+        assert (std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$dst/bin/run"))?.mode & 511u16) == 493u16
         assert std.sys.Fs.read_text("$dst/bin/nested/data")? == "hello"
         std.sys.write_text("$dst/bin/nested/data", "changed")?
         assert std.sys.Fs.read_text("$src/bin/nested/data")? == "hello"

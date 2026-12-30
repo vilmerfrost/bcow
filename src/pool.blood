@@ -1,0 +1,606 @@
+namespace bcow
+
+priv const META_FILE: str = ".bcow-slot.meta"
+priv const META_SCHEMA_VERSION: u64 = 1
+priv const MAX_META_BYTES: u64 = 65536
+priv const MAX_SEGMENT_LEN: u64 = 128
+priv const MAX_ISOLATION_CHECKS: u64 = 256
+priv const SLOT_PREFIX: str = "slot-"
+priv const STAGE_PREFIX: str = ".stage-"
+
+/// Configuration for a prewarmed copy-on-write snapshot pool.
+@derive(Eq, Show, std.Json)
+pub struct PoolSpec {
+    pub pool_root: str,
+    pub cache_key: str,
+    pub max_entries: u64,
+    pub ttl_ms: u64,
+}
+
+/// Metadata describing a seeded, immutable snapshot slot inside a pool.
+@derive(Eq, Show, std.Json)
+pub struct PoolSlot {
+    pub slot_id: str,
+    pub cache_key: str,
+    pub fingerprint: str,
+    pub created_ms: u64,
+    pub path: str,
+}
+
+/// Result of acquiring a checkout from a pool or cloning a cache tree.
+@derive(Eq, Show, std.Json)
+pub struct AcquireReceipt {
+    pub dest_path: str,
+    pub hit_pool: bool,
+    pub cow_method: str,
+    pub slot_id: str,
+    pub isolated: bool,
+    pub files_cloned: u64,
+}
+
+/// Pool slot counts returned by `inspect_pool` and `prune_pool`.
+/// After `prune_pool`, `total_slots` and `valid_slots` report surviving slots
+/// and `pruned_slots` reports all removed expired, broken, staging, and excess entries.
+@derive(Copy, Eq, Show, std.Json)
+pub struct PoolStats {
+    pub total_slots: u64,
+    pub valid_slots: u64,
+    pub expired_slots: u64,
+    pub pruned_slots: u64,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct SlotMeta {
+    schema_version: u64,
+    slot_id: str,
+    cache_key: str,
+    fingerprint: str,
+    created_ms: u64,
+    file_count: u64,
+    bytes_logical: u64,
+    integrity_tag: str,
+}
+
+priv struct ValidSlot {
+    slot_id: str,
+    fingerprint: str,
+    created_ms: u64,
+    file_count: u64,
+}
+
+priv enum SlotStatus {
+    Valid(ValidSlot),
+    Expired(ValidSlot),
+    Broken,
+}
+
+priv fn map_io_kind(kind: std.sys.IoKind) -> CowError {
+    match kind {
+        .NotFound => .NotFound,
+        .Exists | .NotEmpty => .AlreadyExists,
+        .Invalid | .NotDir | .IsDir => .InvalidPath,
+        .Denied => .Io { code: std.os.EACCES },
+        .NotPermitted => .Io { code: std.os.EPERM },
+        .Other { code } => classify(code),
+        .TimedOut | .BrokenPipe | .UnexpectedEof | .WouldBlock => .Io { code: std.os.EIO },
+    }
+}
+
+priv fn validate_segment(name: str) fails { CowError } {
+    if name.is_empty() || name.len() > MAX_SEGMENT_LEN { fail .InvalidPath }
+    if name == "." || name == ".." || name.contains("..") { fail .InvalidPath }
+    let i = 0u64
+    while i < name.len() {
+        let b = name.byte(i)
+        if b == 0u8 || b == 47u8 || b == 92u8 || b < 32u8 || b == 127u8 {
+            fail .InvalidPath
+        }
+        i = i + 1
+    }
+}
+
+priv fn validate_dir_path(path: str) fails { CowError } {
+    if path.is_empty() || path.contains("\0") { fail .InvalidPath }
+    for part in path.split("/") {
+        if part == ".." { fail .InvalidPath }
+    }
+}
+
+priv fn validate_fingerprint(fingerprint: str) fails { CowError } {
+    if fingerprint.is_empty() { fail .InvalidPath }
+    let i = 0u64
+    while i < fingerprint.len() {
+        let b = fingerprint.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 { fail .InvalidPath }
+        i = i + 1
+    }
+}
+
+priv fn validate_spec(spec: PoolSpec) fails { CowError } {
+    validate_dir_path(spec.pool_root)?
+    validate_segment(spec.cache_key)?
+}
+
+priv fn join_path(base: str, leaf: str) -> str {
+    if base.ends_with("/") { "$base$leaf" } else { "$base/$leaf" }
+}
+
+priv fn key_dir_path(spec: PoolSpec) -> str {
+    join_path(spec.pool_root, spec.cache_key)
+}
+
+priv fn is_expired(created_ms: u64, ttl_ms: u64, now_ms: u64) -> bool {
+    if now_ms < created_ms { return false }
+    (now_ms - created_ms) > ttl_ms
+}
+
+priv fn compute_integrity_tag(slot_id: str, cache_key: str, fingerprint: str,
+    created_ms: u64, file_count: u64, bytes_logical: u64) -> str
+{
+    let payload = "bcow.slot.v1\n$slot_id\n$cache_key\n$fingerprint\n$created_ms\n$file_count\n$bytes_logical"
+    let raw = std.bytes.of_str(payload)
+    std.enc.hex_32(std.hash.blake3(raw.view_of()))
+}
+
+priv fn native_method_name() -> str {
+    if std.os.target() is .MacOs { "clonefile" } else { "ficlone" }
+}
+
+priv fn cow_method_for_walk(stats: CloneResult, probe_dir: str) -> str
+    needs { std.os.Libc, CowSys, std.sys.Fs }
+{
+    if stats.files_cloned_cow > 0 && stats.files_copied_fallback == 0 {
+        return native_method_name()
+    }
+    if stats.files_copied_fallback > 0 {
+        return "copy"
+    }
+    if probe_cow_support(probe_dir) { native_method_name() } else { "copy" }
+}
+
+priv fn list_dir_names(dir: std.os.DirFd) -> Vec<str> needs { std.os.Libc } fails { std.os.Errno } {
+    let cursor = std.os.DirCursor.new()
+    let buffer = std.bytes.Bytes.new()
+    let names = Vec.new<str>()
+    loop {
+        let .Some(entry) = cursor.next(dir, mut buffer, 16384)? else { break }
+        let raw = buffer.view_range(entry.name_off, entry.name_off + entry.name_len)
+        let .Ok(name) = try std.text.from_utf8_slice(raw) else { continue }
+        names.push(move name)
+    }
+    names.sort()
+    names
+}
+
+priv fn read_fd_bounded(fd: std.os.Fd, max_bytes: u64) -> std.bytes.Bytes
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let out = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.zeroed(8192)
+    while true {
+        let n = fd.read(mut chunk.slice_mut(0, chunk.len()))?
+        if n == 0 { break }
+        if out.len() + n > max_bytes { fail std.os.Errno { code: std.os.EFBIG } }
+        out.push_bytes(chunk.view_range(0, n))
+    }
+    out
+}
+
+priv fn read_slot_meta(slot_dir: std.os.DirFd) -> Option<SlotMeta> needs { std.os.Libc } {
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let .Ok(fd) = try slot_dir.open_at_bytes(META_FILE, flags, 0u32) else { return .None }
+    defer std.os.close_quiet(move fd)
+    let .Ok(st) = try fd.fstat() else { return .None }
+    if std.sys.stat_meta(st).kind != .File { return .None }
+    let .Ok(bytes) = try read_fd_bounded(fd, MAX_META_BYTES) else { return .None }
+    let .Ok(text) = try bytes.to_str() else { return .None }
+    let .Ok(meta) = try std.json.decode<SlotMeta>(text) else { return .None }
+    .Some(move meta)
+}
+
+priv fn inspect_slot_entry(key_dir: std.os.DirFd, name: str, spec: PoolSpec, now_ms: u64) -> SlotStatus
+    needs { std.os.Libc }
+{
+    if (try validate_segment(name)).is_err() { return .Broken }
+    let .Ok(slot_dir) = try key_dir.open_dir_at_nofollow(name) else { return .Broken }
+    defer std.os.DirFd.close_quiet(move slot_dir)
+    let .Some(meta) = read_slot_meta(slot_dir) else { return .Broken }
+    if meta.schema_version != META_SCHEMA_VERSION { return .Broken }
+    if meta.slot_id != name || meta.cache_key != spec.cache_key { return .Broken }
+    if (try validate_segment(meta.slot_id)).is_err() { return .Broken }
+    if (try validate_fingerprint(meta.fingerprint)).is_err() { return .Broken }
+    let expected = compute_integrity_tag(
+        meta.slot_id,
+        meta.cache_key,
+        meta.fingerprint,
+        meta.created_ms,
+        meta.file_count,
+        meta.bytes_logical,
+    )
+    if meta.integrity_tag != expected { return .Broken }
+    let .Ok(tree_stat) = try metadata(slot_dir, "tree") else { return .Broken }
+    if tree_stat.kind != .Dir { return .Broken }
+    let info = ValidSlot {
+        slot_id: meta.slot_id,
+        fingerprint: meta.fingerprint,
+        created_ms: meta.created_ms,
+        file_count: meta.file_count,
+    }
+    if is_expired(info.created_ms, spec.ttl_ms, now_ms) {
+        .Expired(move info)
+    } else {
+        .Valid(move info)
+    }
+}
+
+priv fn remove_dir_contents(dir: std.os.DirFd) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.fchmod(dir.raw_fd(), 448u32)?
+    let cursor = std.os.DirCursor.new()
+    let buffer = std.bytes.Bytes.new()
+    let dirs = Vec.new<str>()
+    let others = Vec.new<str>()
+    loop {
+        let .Some(entry) = cursor.next(dir, mut buffer, 16384)? else { break }
+        let raw = buffer.view_range(entry.name_off, entry.name_off + entry.name_len)
+        let .Ok(name) = try std.text.from_utf8_slice(raw) else { continue }
+        match entry_kind(dir, name, entry.dtype)? {
+            .Dir => dirs.push(move name),
+            .File | .Symlink | .Other => others.push(move name),
+        }
+    }
+    for name in others {
+        dir.unlink_at(name, 0)?
+    }
+    for name in dirs {
+        let child = dir.open_dir_at_nofollow(name)?
+        {
+            defer std.os.DirFd.close_quiet(move child)
+            remove_dir_contents(child)?
+        }
+        dir.unlink_at(name, std.os.AT_REMOVEDIR)?
+    }
+}
+
+priv fn remove_entry_at(parent: std.os.DirFd, name: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let meta = try metadata(parent, name)
+    let .Ok(st) = meta else {
+        if meta is .Err(e) && e.code == std.os.ENOENT { return }
+        let _ = meta?
+        return
+    }
+    if st.kind == .Dir {
+        let child = parent.open_dir_at_nofollow(name)?
+        {
+            defer std.os.DirFd.close_quiet(move child)
+            remove_dir_contents(child)?
+        }
+        parent.unlink_at(name, std.os.AT_REMOVEDIR)?
+    } else {
+        parent.unlink_at(name, 0)?
+    }
+}
+
+priv fn remove_if_empty_dir(dest_dir: str) -> bool needs { std.os.Libc } {
+    let .Ok(parts) = try split_path(dest_dir) else { return false }
+    let .Ok(parent) = try directory(parts.parent) else { return false }
+    defer std.os.DirFd.close_quiet(move parent)
+    (try parent.unlink_at(parts.leaf, std.os.AT_REMOVEDIR)).is_ok()
+}
+
+priv fn clone_fast_into_dest(src_dir: str, dest_dir: str) -> DirClone
+    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
+{
+    match try clone_dir_fast(src_dir, dest_dir, true) {
+        .Ok(result) => result,
+        .Err(.AlreadyExists) => {
+            if !remove_if_empty_dir(dest_dir) { fail .AlreadyExists }
+            clone_dir_fast(src_dir, dest_dir, true)?
+        },
+        .Err(e) => fail e,
+    }
+}
+
+priv fn clone_tree_into_dest(src_dir: str, dest_dir: str) -> CloneResult
+    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
+{
+    match try clone_tree(src_dir, dest_dir, [], true) {
+        .Ok(result) => result,
+        .Err(.AlreadyExists) => {
+            if !remove_if_empty_dir(dest_dir) { fail .AlreadyExists }
+            clone_tree(src_dir, dest_dir, [], true)?
+        },
+        .Err(e) => fail e,
+    }
+}
+
+priv fn verify_dir_isolated(src: std.os.DirFd, dst: std.os.DirFd, mut remaining: u64) -> bool
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    if remaining == 0 { return true }
+    let names = list_dir_names(dst)?
+    for name in names {
+        if remaining == 0 { return true }
+        let dst_st = metadata(dst, name)?
+        match dst_st.kind {
+            .File => {
+                if dst_st.nlink > 1 { return false }
+                let .Ok(src_st) = try metadata(src, name) else { return false }
+                if src_st.kind != .File || dst_st.file_id() == src_st.file_id() {
+                    return false
+                }
+                remaining = remaining - 1
+            },
+            .Dir => {
+                let .Ok(src_child) = try src.open_dir_at_nofollow(name) else { return false }
+                defer std.os.DirFd.close_quiet(move src_child)
+                let dst_child = dst.open_dir_at_nofollow(name)?
+                defer std.os.DirFd.close_quiet(move dst_child)
+                if !verify_dir_isolated(src_child, dst_child, mut remaining)? { return false }
+            },
+            .Symlink | .Other => { return false },
+        }
+    }
+    true
+}
+
+priv fn verify_tree_isolated(src_dir: str, dst_dir: str) -> bool needs { std.os.Libc } {
+    let .Ok(src) = try directory(src_dir) else { return false }
+    defer std.os.DirFd.close_quiet(move src)
+    let .Ok(dst) = try directory(dst_dir) else { return false }
+    defer std.os.DirFd.close_quiet(move dst)
+    let budget = MAX_ISOLATION_CHECKS
+    verify_dir_isolated(src, dst, mut budget) ?? false
+}
+
+priv fn open_key_dir_optional(spec: PoolSpec) -> Option<std.os.DirFd>
+    needs { std.os.Libc } fails { CowError }
+{
+    match try directory(key_dir_path(spec)) {
+        .Ok(dir) => .Some(move dir),
+        .Err(e) => {
+            if e.code == std.os.ENOENT { return .None }
+            fail classify(e.code)
+        },
+    }
+}
+
+priv fn slot_is_newer(a: ValidSlot, b: ValidSlot) -> bool {
+    if a.created_ms != b.created_ms {
+        return a.created_ms > b.created_ms
+    }
+    a.slot_id > b.slot_id
+}
+
+priv fn compare_oldest(a: ValidSlot, b: ValidSlot) -> std.Ordering {
+    if a.created_ms < b.created_ms { return .Less }
+    if a.created_ms > b.created_ms { return .Greater }
+    if a.slot_id < b.slot_id { return .Less }
+    if a.slot_id > b.slot_id { return .Greater }
+    .Equal
+}
+
+/// Clone `source_dir` into a staged directory under `spec.pool_root`, write an
+/// atomic `.bcow-slot.meta` manifest, and atomically publish it as a ready slot.
+pub fn seed_slot(spec: PoolSpec, source_dir: str, fingerprint: str, now_ms: u64) -> PoolSlot
+    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
+{
+    validate_spec(spec)?
+    validate_dir_path(source_dir)?
+    validate_fingerprint(fingerprint)?
+    let key_path = key_dir_path(spec)
+    try { std.sys.Fs.make_dir_all(key_path)? }
+    catch { std.sys.IoError { kind, .. } => fail map_io_kind(kind) }
+    let key_dir = try { directory(key_path)? }
+    catch { std.os.Errno { code } => fail classify(code) }
+    defer std.os.DirFd.close_quiet(move key_dir)
+    let (pid, nonce) = std.sys.Fs.temp_seed("bcow-slot")
+    let stage_name = "$STAGE_PREFIX$pid-$nonce"
+    let slot_id = "$SLOT_PREFIX$now_ms-$pid-$nonce"
+    validate_segment(slot_id)?
+    try { key_dir.mkdir_at_bytes(stage_name, 448u32)? }
+    catch { std.os.Errno { code } => fail classify(code) }
+    errdefer { let _ = try remove_entry_at(key_dir, stage_name) }
+    let stage_path = join_path(key_path, stage_name)
+    let tree_path = join_path(stage_path, "tree")
+    let cloned = clone_tree(source_dir, tree_path, [], true)?
+    let file_count = cloned.files_cloned_cow + cloned.files_copied_fallback
+    let tag = compute_integrity_tag(
+        slot_id,
+        spec.cache_key,
+        fingerprint,
+        now_ms,
+        file_count,
+        cloned.bytes_logical,
+    )
+    let meta = SlotMeta {
+        schema_version: META_SCHEMA_VERSION,
+        slot_id: slot_id.clone(),
+        cache_key: spec.cache_key.clone(),
+        fingerprint: fingerprint.clone(),
+        created_ms: now_ms,
+        file_count,
+        bytes_logical: cloned.bytes_logical,
+        integrity_tag: tag,
+    }
+    let meta_json = std.json.encode(meta)
+    let meta_bytes = std.bytes.of_str(meta_json)
+    try {
+        std.sys.Fs.write_durable(join_path(stage_path, META_FILE), meta_bytes.view_of(), .Ordered)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(stage_path))?
+    } catch { std.sys.IoError { kind, .. } => fail map_io_kind(kind) }
+    try {
+        provide { std.mem.Arena } {
+            let _ = CowSys.publish(key_dir.raw_fd(), c_name(stage_name)?, c_name(slot_id)?)?
+        }
+    } catch { std.os.Errno { code } => fail classify(code) }
+    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(key_path))? }
+    catch { std.sys.IoError { kind, .. } => fail map_io_kind(kind) }
+    PoolSlot {
+        slot_id: slot_id.clone(),
+        cache_key: spec.cache_key.clone(),
+        fingerprint: fingerprint.clone(),
+        created_ms: now_ms,
+        path: join_path(key_path, slot_id),
+    }
+}
+
+/// Acquire an isolated checkout at `dest_dir` from a matching, non-expired pool
+/// slot, or fall back to cloning `fallback_source_dir`. Refuses unsafe keys and
+/// existing non-empty destinations.
+pub fn acquire_checkout(spec: PoolSpec, fingerprint: str, dest_dir: str,
+    fallback_source_dir: str, now_ms: u64) -> AcquireReceipt
+    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
+{
+    validate_spec(spec)?
+    validate_fingerprint(fingerprint)?
+    validate_dir_path(dest_dir)?
+    let key_path = key_dir_path(spec)
+    let chosen: Option<ValidSlot> = .None
+    if open_key_dir_optional(spec)? is .Some(key_dir) {
+        defer std.os.DirFd.close_quiet(move key_dir)
+        let names = try { list_dir_names(key_dir)? }
+        catch { std.os.Errno { code } => fail classify(code) }
+        for name in names {
+            if !name.starts_with(SLOT_PREFIX) { continue }
+            match inspect_slot_entry(key_dir, name, spec, now_ms) {
+                .Valid(info) => {
+                    if info.fingerprint != fingerprint { continue }
+                    let pick = match chosen {
+                        .None => true,
+                        .Some(prev) => slot_is_newer(info, prev),
+                    }
+                    if pick { chosen = .Some(move info) }
+                },
+                .Expired(_) | .Broken => {},
+            }
+        }
+    }
+    if chosen is .Some(slot) {
+        let slot_tree = join_path(join_path(key_path, slot.slot_id), "tree")
+        let outcome = clone_fast_into_dest(slot_tree, dest_dir)?
+        let (method, files_cloned) = match outcome {
+            .Native => ("clonefile", slot.file_count),
+            .Walked(stats) => (
+                cow_method_for_walk(stats, dest_dir),
+                stats.files_cloned_cow + stats.files_copied_fallback,
+            ),
+        }
+        let isolated = verify_tree_isolated(slot_tree, dest_dir)
+        return AcquireReceipt {
+            dest_path: dest_dir.clone(),
+            hit_pool: true,
+            cow_method: method,
+            slot_id: slot.slot_id,
+            isolated,
+            files_cloned,
+        }
+    }
+    validate_dir_path(fallback_source_dir)?
+    let stats = clone_tree_into_dest(fallback_source_dir, dest_dir)?
+    let method = cow_method_for_walk(stats, dest_dir)
+    let isolated = verify_tree_isolated(fallback_source_dir, dest_dir)
+    AcquireReceipt {
+        dest_path: dest_dir.clone(),
+        hit_pool: false,
+        cow_method: method,
+        slot_id: "",
+        isolated,
+        files_cloned: stats.files_cloned_cow + stats.files_copied_fallback,
+    }
+}
+
+/// Clone a build cache or compatible environment tree with verified write isolation
+/// (no shared inodes or mutable hardlinks with the source).
+pub fn clone_cache_isolated(src_cache_dir: str, dest_cache_dir: str) -> AcquireReceipt
+    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
+{
+    validate_dir_path(src_cache_dir)?
+    validate_dir_path(dest_cache_dir)?
+    let stats = clone_tree_into_dest(src_cache_dir, dest_cache_dir)?
+    let method = cow_method_for_walk(stats, dest_cache_dir)
+    let isolated = verify_tree_isolated(src_cache_dir, dest_cache_dir)
+    AcquireReceipt {
+        dest_path: dest_cache_dir.clone(),
+        hit_pool: false,
+        cow_method: method,
+        slot_id: "",
+        isolated,
+        files_cloned: stats.files_cloned_cow + stats.files_copied_fallback,
+    }
+}
+
+/// Inspect pool slot counts without mutating the filesystem.
+pub fn inspect_pool(spec: PoolSpec, now_ms: u64) -> PoolStats
+    needs { std.os.Libc } fails { CowError }
+{
+    validate_spec(spec)?
+    let stats = PoolStats { total_slots: 0, valid_slots: 0, expired_slots: 0, pruned_slots: 0 }
+    let .Some(key_dir) = open_key_dir_optional(spec)? else { return stats }
+    defer std.os.DirFd.close_quiet(move key_dir)
+    let names = try { list_dir_names(key_dir)? }
+    catch { std.os.Errno { code } => fail classify(code) }
+    for name in names {
+        if !name.starts_with(SLOT_PREFIX) { continue }
+        stats.total_slots = stats.total_slots + 1
+        match inspect_slot_entry(key_dir, name, spec, now_ms) {
+            .Valid(_) => { stats.valid_slots = stats.valid_slots + 1 },
+            .Expired(_) => { stats.expired_slots = stats.expired_slots + 1 },
+            .Broken => {},
+        }
+    }
+    stats
+}
+
+/// Remove expired slots, broken or staging leftovers, and oldest slots exceeding
+/// `spec.max_entries`.
+pub fn prune_pool(spec: PoolSpec, now_ms: u64) -> PoolStats
+    needs { std.os.Libc, std.sys.Fs } fails { CowError }
+{
+    validate_spec(spec)?
+    let .Some(key_dir) = open_key_dir_optional(spec)? else {
+        return PoolStats { total_slots: 0, valid_slots: 0, expired_slots: 0, pruned_slots: 0 }
+    }
+    defer std.os.DirFd.close_quiet(move key_dir)
+    let names = try { list_dir_names(key_dir)? }
+    catch { std.os.Errno { code } => fail classify(code) }
+    let valid = Vec.new<ValidSlot>()
+    let pruned = 0u64
+    for name in names {
+        if !name.starts_with(SLOT_PREFIX) {
+            try { remove_entry_at(key_dir, name)? }
+            catch { std.os.Errno { code } => fail classify(code) }
+            pruned = pruned + 1
+            continue
+        }
+        match inspect_slot_entry(key_dir, name, spec, now_ms) {
+            .Valid(info) => valid.push(move info),
+            .Expired(_) | .Broken => {
+                try { remove_entry_at(key_dir, name)? }
+                catch { std.os.Errno { code } => fail classify(code) }
+                pruned = pruned + 1
+            },
+        }
+    }
+    valid.sort_by(compare_oldest)
+    let kept = valid.len()
+    let drop_count = if kept > spec.max_entries { kept - spec.max_entries } else { 0u64 }
+    let idx = 0u64
+    while idx < drop_count {
+        let victim = valid[idx].slot_id.clone()
+        try { remove_entry_at(key_dir, victim)? }
+        catch { std.os.Errno { code } => fail classify(code) }
+        pruned = pruned + 1
+        idx = idx + 1
+    }
+    if pruned > 0 {
+        try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(key_dir_path(spec)))? }
+        catch { std.sys.IoError { kind, .. } => fail map_io_kind(kind) }
+    }
+    let remaining = kept - drop_count
+    PoolStats {
+        total_slots: remaining,
+        valid_slots: remaining,
+        expired_slots: 0,
+        pruned_slots: pruned,
+    }
+}

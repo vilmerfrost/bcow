@@ -1,4 +1,4 @@
-# bcow 0.2.0
+# bcow 0.3.0
 
 A Blood 0.0.28 library for independent file and directory copies on macOS and Linux.
 Blood handles traversal, permissions, fallback, accounting and cleanup. A C11 shim
@@ -66,6 +66,22 @@ pub fn clone_dir_fast(src_dir: str, dst_dir: str, allow_fallback: bool) -> DirCl
     needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
 
 pub fn probe_cow_support(dir: str) -> bool needs { std.os.Libc, CowSys, std.sys.Fs }
+
+pub fn seed_slot(spec: PoolSpec, source_dir: str, fingerprint: str, now_ms: u64) -> PoolSlot
+    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
+
+pub fn acquire_checkout(spec: PoolSpec, fingerprint: str, dest_dir: str,
+    fallback_source_dir: str, now_ms: u64) -> AcquireReceipt
+    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
+
+pub fn clone_cache_isolated(src_cache_dir: str, dest_cache_dir: str) -> AcquireReceipt
+    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
+
+pub fn prune_pool(spec: PoolSpec, now_ms: u64) -> PoolStats
+    needs { std.os.Libc, std.sys.Fs } fails { CowError }
+
+pub fn inspect_pool(spec: PoolSpec, now_ms: u64) -> PoolStats
+    needs { std.os.Libc } fails { CowError }
 ```
 
 - `CloneMode.NativeCow` requires a successful `fclonefileat` with `CLONE_NOFOLLOW`
@@ -140,14 +156,48 @@ The destination tree must be outside the source. Existing destinations are
 never replaced. A tree failure can leave completed files and directories.
 Use a stable source when you need a consistent snapshot across files.
 
+## Prewarmed CoW pool and isolated cache helpers
+
+The pool helpers in `src/pool.blood` accept caller-supplied `now_ms: u64`
+timestamps and keep package `caps: [.Fs, .Scheduler]` unchanged (no `.Clock`,
+`.Env`, or `.Process` capabilities).
+
+- `PoolSpec { pool_root, cache_key, max_entries, ttl_ms }` scopes slots under
+  `<pool_root>/<cache_key>/`. `cache_key` and `slot_id` reject empty strings,
+  `.` / `..`, `/`, `\`, NUL, and control characters with `CowError.InvalidPath`.
+- `seed_slot(spec, source_dir, fingerprint, now_ms)` screens `source_dir` into
+  a private `.stage-*` directory via `clone_tree`, writes an atomic, durable
+  `.bcow-slot.meta` manifest with a BLAKE3 `integrity_tag`, syncs the staging
+  directory, and publishes the slot atomically via `CowSys.publish`.
+- `acquire_checkout(spec, fingerprint, dest_dir, fallback_source_dir, now_ms)`
+  selects the newest verified, non-expired slot matching `(cache_key, fingerprint)`
+  (`now_ms - created_ms <= ttl_ms`). On a hit, it clones `<slot>/tree` via
+  `clone_dir_fast` (`"clonefile"` on APFS, `"ficlone"` on reflink Linux, or
+  `"copy"` fallback); on a miss, it clones `fallback_source_dir` via
+  `clone_tree`. Existing non-empty directories, files, and symlinks at
+  `dest_dir` fail with `CowError.AlreadyExists` untouched; existing empty
+  directories are atomically replaced.
+- `clone_cache_isolated(src_cache_dir, dest_cache_dir)` clones a build cache or
+  virtual environment tree via `clone_tree` (breaking hardlinks and skipping
+  symlinks) and verifies runtime write isolation (`dst.file_id() != src.file_id()`
+  and `dst.nlink <= 1`).
+- `inspect_pool(spec, now_ms)` reads slot counts without modifying disk.
+- `prune_pool(spec, now_ms)` removes expired slots (`now_ms - created_ms > ttl_ms`),
+  broken or tampered slots, `.stage-*` leftovers, and the oldest valid slots
+  above `max_entries`, returning surviving counts and `pruned_slots`.
+
 ## Verify
 
 Run these commands from the package root with Blood 0.0.28 and a C11 compiler.
 
 ```sh
 cc -std=c11 -Wall -Wextra -Wpedantic -Werror -fsyntax-only src/cow_shim.c
-blood check && blood lint && blood test --show-output
+blood check && blood lint
+BLOOD_NO_VERDICT_CACHE=1 blood test --show-output
+BLOOD_NO_VERDICT_CACHE=1 blood test --release --show-output
 bsynth scan --repo . --json
+blint check --repo . --pack blood --json
+blint check --repo . --pack docs --json
 ```
 
 The macOS tests require an APFS temporary directory and exercise copying from
