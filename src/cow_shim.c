@@ -11,6 +11,12 @@
 #ifdef __APPLE__
 #include <sys/clonefile.h>
 
+int bcow_clone_dir_at(int src, int parent, const char *name) {
+    int rc = clonefileat(src, ".", parent, name, CLONE_NOFOLLOW);
+    if (rc < 0 && errno == EOPNOTSUPP) errno = ENOTSUP;
+    return rc;
+}
+
 int bcow_fclonefileat(int src, int parent, const char *name) {
     int rc = fclonefileat(src, parent, name, CLONE_NOFOLLOW);
     if (rc < 0 && errno == EOPNOTSUPP) errno = ENOTSUP;

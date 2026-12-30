@@ -1,6 +1,6 @@
-# bcow 0.1.0
+# bcow 0.2.0
 
-A Blood 0.0.25 library for independent file and directory copies on macOS and Linux.
+A Blood 0.0.28 library for independent file and directory copies on macOS and Linux.
 Blood handles traversal, permissions, fallback, accounting and cleanup. A C11 shim
 calls the native clone and no-replace rename operations.
 
@@ -8,8 +8,9 @@ calls the native clone and no-replace rename operations.
 
 For a standalone package, pin a commit from GitHub, keep any existing FFI
 settings, and run `blood pkg lock`. Both the library and the dependency must
-allow `.Fs`. If the consuming package limits its own capabilities, include
-`.Fs` there too.
+allow `.Fs`. If the consuming application limits its own capabilities, include
+`.Fs` and `.Scheduler` in its root `caps`. The dependency needs only `.Fs`.
+Set any toolchain pin in the consuming workspace.
 
 ```blood
 deps: [Dep {
@@ -28,10 +29,16 @@ deps: [Dep { name: "bcow", source: .Path { path: "../bcow" }, caps: [.Fs], allow
 ffi: Ffi {}
 ```
 
-The caller supplies the real host filesystem, libc and the clone service at
-its program or test boundary. The filesystem layer supplies temporary names.
+The caller supplies the real host filesystem, libc and `CowSys` at its
+program or test boundary. The filesystem layer supplies temporary names.
 All file operations use real OS descriptors, even if a virtual filesystem layer
 is installed.
+
+`clone_file` and `clone_tree` retain their signatures. In 0.2.0, `CowSys`
+bundles `CowNative` (the raw syscall service) and `std.tasks.PoolTasks`.
+If the same scope already supplies a task scheduler, provide `bcow.CowNative`
+alongside that scheduler instead of adding a second pool. Use `bcow.CowNative`
+for direct syscall bindings.
 
 ```blood
 namespace demo
@@ -55,6 +62,9 @@ pub fn clone_file(src: str, dst: str, allow_fallback: bool) -> CloneMode
 pub fn clone_tree(src_dir: str, dst_dir: str, skip_names: Vec<str>, allow_fallback: bool) -> CloneResult
     needs { std.os.Libc, CowSys, std.sys.Fs } fails { CowError }
 
+pub fn clone_dir_fast(src_dir: str, dst_dir: str, allow_fallback: bool) -> DirClone
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { CowError }
+
 pub fn probe_cow_support(dir: str) -> bool needs { std.os.Libc, CowSys, std.sys.Fs }
 ```
 
@@ -74,6 +84,27 @@ pub fn probe_cow_support(dir: str) -> bool needs { std.os.Libc, CowSys, std.sys.
   `Io { code: i32 }` for the underlying errno. An existing destination link
   can report `AlreadyExists`. A link in a parent path can report `InvalidPath`.
 
+## Choosing a directory operation
+
+Use `clone_tree` for filtering, per-file counts, or any tree that needs
+screening. Even an empty skip list keeps these checks.
+
+Use `clone_dir_fast` only for a trusted, immutable tree whose entire contents
+you want. Prefer regular files and directories only. The native operation
+can retain symlinks and other entries the walker would skip. On macOS it
+tries one `clonefileat` call relative to the open source and destination
+parent. `DirClone.Native` means that call succeeded. There is no user-space
+walk or per-entry count. [Apple describes directory cloning](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/clonefile.2)
+as cloning each entry and discourages it for general use. Kernel work can
+grow with tree size.
+
+Linux always uses the same walker as `clone_tree`. On macOS a cross-device,
+unsupported, missing-syscall or destination-exists error selects that walker
+with the same open directories. Existing targets still raise `AlreadyExists`.
+`DirClone.Walked(result)` carries the usual `CloneResult`. In either API,
+`allow_fallback` controls byte copies. Set it to `false` to require native
+clones for every file even if the directory operation is unavailable.
+
 ## Tree and path rules
 
 Use physical paths with existing parents and a new destination name without
@@ -83,10 +114,18 @@ instead of a symlink alias. Paths may be absolute or relative. Callers must
 choose trusted roots and destination parents. The API accepts parent components
 and does not confine arbitrary caller paths to a sandbox.
 
-Directory traversal checks each child with no-follow metadata. Skip rules match
+The walker builds one set of exclusions per call. Skip rules match
 an exact basename at any depth or an exact slash-separated path relative to
 the source root. No glob expansion occurs. Symlinks, special files and names
 outside UTF-8 count as skipped. A skipped directory counts once.
+
+For `DT_REG`, the walker goes directly to a no-follow open and verifies the
+open file with `fstat`. Other types, including `DT_UNKNOWN`, get a no-follow
+`fstatat` first. The walker sorts file names in each directory, clones them
+with `std.tasks.par_map` and checks results in name order. It then visits
+subdirectories in name order and restores directory permissions. Workers
+can complete other files before the first error is reported. Each hard-linked
+source name gets an independent destination file.
 
 `CloneResult` contains five `u64` fields. `files_cloned_cow` and
 `files_copied_fallback` count successful files by mode. `dirs_created` includes
@@ -101,7 +140,7 @@ Use a stable source when you need a consistent snapshot across files.
 
 ## Verify
 
-Run these commands from the package root with Blood 0.0.25 and a C11 compiler.
+Run these commands from the package root with Blood 0.0.28 and a C11 compiler.
 
 ```sh
 cc -std=c11 -Wall -Wextra -Wpedantic -Werror -fsyntax-only src/cow_shim.c
@@ -110,7 +149,9 @@ bsynth scan --repo . --json
 ```
 
 The macOS tests require an APFS temporary directory and exercise copying from
-the system volume to the data volume. Linux tests use the filesystem probe to
-check strict refusal and fallback on filesystems without reflinks.
+the system volume to the data volume, including `/usr/share/dict`. Linux tests
+probe for reflinks and exercise cross-device fallback when `/dev/shm` is on
+a separate filesystem. Both suites verify in-place writes, repeated filters,
+parallel failure order and a 256-file nested tree.
 
 MIT licensed.

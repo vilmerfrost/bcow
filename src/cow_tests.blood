@@ -207,3 +207,189 @@ test "directory cursor counts all chunks and unrepresentable names" {
         assert std.sys.Fs.list(dst)?.len() == 100
     }
 }
+
+test "parallel tree counts nested files, repeated exclusions and hard links" {
+    provide { std.sys.Host, std.os.Libc, CowSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = tmp.join("source")?
+        let dst = tmp.join("copy")?
+        let skips = Vec.new<str>()
+        for i in 0..256 { skips.push("unused-$i") }
+        skips.push("drop")
+        skips.push("drop")
+        skips.push("dir-2/sub/file-7")
+        skips.push("dir-2/sub/file-7")
+        for d in 0..4 {
+            let path = "$src/dir-$d/sub"
+            std.sys.Fs.make_dir_all("$path/drop")?
+            std.sys.write_text("$path/drop/hidden", "skip")?
+            for i in 0..64 { std.sys.write_text("$path/file-$i", "abc")? }
+            std.sys.Fs.symlink("$path/file-0", "$path/link")?
+        }
+        let dir = directory(src)?
+        defer std.os.DirFd.close_quiet(move dir)
+        dir.link_at_bytes("dir-0/sub/file-0", dir, "hard", 0)?
+        let stats = clone_tree(src, dst, skips, true)?
+        assert stats.skipped == 9
+        assert stats.dirs_created == 9
+        assert stats.files_cloned_cow + stats.files_copied_fallback == 256
+        assert stats.bytes_logical == 768
+        for d in 0..4 {
+            let path = "$dst/dir-$d/sub"
+            assert !std.sys.Fs.exists("$path/drop")?
+            assert (try std.sys.Fs.read_link("$path/link")).is_err()
+            for i in 0..64 {
+                if d == 2 && i == 7 {
+                    assert !std.sys.Fs.exists("$path/file-$i")?
+                } else {
+                    assert std.sys.Fs.read_text("$path/file-$i")? == "abc"
+                }
+            }
+        }
+        let out = std.sys.Fs.open("$dst/hard", .ReadWrite)?
+        defer std.sys.Fs.close(move out)?
+        assert std.sys.Fs.write_at(out, 0, b"xyz")? == 3
+        assert std.sys.Fs.read_text("$src/hard")? == "abc"
+        assert std.sys.Fs.read_text("$dst/dir-0/sub/file-0")? == "abc"
+        std.sys.Stdio.eprintln("parallel width=${std.tasks.Tasks.width()} stats=$stats")
+    }
+}
+
+test "DT_REG skips lookup but the descriptor still rejects links and directories" {
+    provide { std.sys.Host, std.os.Libc, CowSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = directory(tmp.path())?
+        defer std.os.DirFd.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(tmp.join("child")?)?
+        std.sys.write_text(tmp.join("file")?, "abc")?
+        std.sys.Fs.symlink("file", tmp.join("link")?)?
+        assert entry_kind(dir, "absent", 8u8)? is .File
+        assert (try entry_kind(dir, "absent", 0u8)) == .Err(std.os.Errno { code: std.os.ENOENT })
+        assert entry_kind(dir, "file", 0u8)? is .File
+        assert entry_kind(dir, "child", 0u8)? is .Dir
+        assert entry_kind(dir, "link", 4u8)? is .Symlink
+        assert (try clone_at(dir, "link", dir, "out", true)) == .Err(std.os.Errno { code: std.os.ELOOP })
+        assert (try clone_at(dir, "child", dir, "out", true)) == .Err(std.os.Errno { code: std.os.EINVAL })
+        assert !std.sys.Fs.exists(tmp.join("out")?)?
+    }
+}
+
+test "parallel failures follow input order and never replace existing files" {
+    provide { std.sys.Host, std.os.Libc, CowSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = directory(tmp.path())?
+        defer std.os.DirFd.close_quiet(move dir)
+        std.sys.write_text(tmp.join("existing")?, "keep")?
+        let stats = CloneResult { files_cloned_cow: 0, files_copied_fallback: 0,
+            dirs_created: 0, bytes_logical: 0, skipped: 0 }
+        for _ in 0..8 {
+            let first = try clone_files(dir, dir, ["absent", "existing"], true, mut stats)
+            assert first == .Err(std.os.Errno { code: std.os.ENOENT })
+            let second = try clone_files(dir, dir, ["existing", "absent"], true, mut stats)
+            assert second == .Err(std.os.Errno { code: std.os.EEXIST })
+        }
+        assert std.sys.Fs.read_text(tmp.join("existing")?)? == "keep"
+        assert std.sys.Fs.list(tmp.path())?.len() == 1
+    }
+}
+
+@target(os: "macos")
+test "fast directory cross-volume walk preserves strict mode and excludes symlinks" {
+    provide { std.sys.Host, std.os.Libc, CowSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = "/usr/share/dict"
+        let dst = tmp.join("copy")?
+        assert (try clone_dir_fast(src, tmp.join("strict")?, false)) is .Err(CowError.Unsupported)
+        let mode = clone_dir_fast(src, dst, true)?
+        let .Walked(stats) = mode else { assert false; return }
+        assert stats.files_copied_fallback > 0 && stats.files_cloned_cow == 0
+        assert stats.skipped > 0
+        assert std.sys.Fs.read("$src/README")? == std.sys.Fs.read("$dst/README")?
+        assert !std.sys.Fs.exists("$dst/words")?
+    }
+}
+
+@target(os: "linux")
+test "fast directory walk on Linux copies bytes across filesystems" {
+    provide { std.sys.Host, std.os.Libc, CowSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow")?
+        defer std.r#test.TempDir.close(move tmp)?
+        if !std.sys.Fs.exists("/dev/shm")? { return }
+        if std.sys.Fs.stat("/dev/shm")?.dev == std.sys.Fs.stat(tmp.path())?.dev { return }
+        let other = std.r#test.TempDir.new_in("/dev/shm", "bcow")?
+        defer std.r#test.TempDir.close(move other)?
+        std.sys.write_text(tmp.join("value")?, "abc")?
+        assert (try clone_dir_fast(tmp.path(), other.join("strict")?, false)) is .Err(CowError.Unsupported)
+        let dst = other.join("copy")?
+        let .Walked(stats) = clone_dir_fast(tmp.path(), dst, true)? else { assert false; return }
+        assert stats.files_copied_fallback == 1 && stats.files_cloned_cow == 0
+        assert std.sys.Fs.read_text("$dst/value")? == "abc"
+        std.sys.Stdio.eprintln("Linux cross-device fallback=$stats")
+    }
+}
+
+test "fast directory clone selects the platform path and isolates in-place writes" {
+    provide { std.sys.Host, std.os.Libc, CowSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = tmp.join("source")?
+        let dst = tmp.join("copy")?
+        std.sys.Fs.make_dir_all("$src/nested/empty")?
+        std.sys.write_text("$src/nested/value", "first")?
+        let native = probe_cow_support(tmp.path())
+        if std.os.target() is .Linux && !native {
+            let strict = tmp.join("strict")?
+            assert (try clone_dir_fast(src, strict, false)) is .Err(CowError.Unsupported)
+            assert !std.sys.Fs.exists("$strict/nested/value")?
+        }
+        let mode = clone_dir_fast(src, dst, !native)?
+        std.sys.Stdio.eprintln("clone_dir_fast=$mode")
+        if std.os.target() is .MacOs {
+            assert mode is .Native
+        } else {
+            let .Walked(stats) = mode else { assert false; return }
+            assert stats.dirs_created == 3 && stats.skipped == 0
+            assert stats.bytes_logical == 5
+            assert stats.files_cloned_cow + stats.files_copied_fallback == 1
+            assert (stats.files_cloned_cow == 1) == native
+        }
+        assert std.sys.Fs.list("$dst/nested/empty")?.is_empty()
+        assert std.sys.Fs.read_text("$dst/nested/value")? == "first"
+        let a = std.sys.Fs.open("$src/nested/value", .ReadWrite)?
+        defer std.sys.Fs.close(move a)?
+        let b = std.sys.Fs.open("$dst/nested/value", .ReadWrite)?
+        defer std.sys.Fs.close(move b)?
+        assert std.sys.Fs.stat_fd(a)?.file_id() != std.sys.Fs.stat_fd(b)?.file_id()
+        assert std.sys.Fs.write_at(b, 0, b"other")? == 5
+        assert std.sys.Fs.read_text("$src/nested/value")? == "first"
+        assert std.sys.Fs.write_at(a, 0, b"third")? == 5
+        assert std.sys.Fs.read_text("$dst/nested/value")? == "other"
+        assert (try clone_dir_fast(src, dst, true)) is .Err(CowError.AlreadyExists)
+        assert std.sys.Fs.read_text("$dst/nested/value")? == "other"
+    }
+}
+
+test "fast directory clone rejects aliases, links and descendants" {
+    provide { std.sys.Host, std.os.Libc, CowSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = tmp.join("source")?
+        let dst = tmp.join("copy")?
+        let link = tmp.join("link")?
+        std.sys.Fs.make_dir_all("$src/sub")?
+        std.sys.Fs.symlink(src, link)?
+        assert (try clone_dir_fast("", dst, true)) is .Err(CowError.InvalidPath)
+        assert (try clone_dir_fast(link, dst, true)).is_err()
+        assert (try clone_dir_fast("$link/sub", dst, true)).is_err()
+        assert (try clone_dir_fast(src, "$link/new", true)).is_err()
+        assert (try clone_dir_fast(src, link, true)) is .Err(CowError.AlreadyExists)
+        assert (try clone_dir_fast(src, "$src/sub/../new", true)) is .Err(CowError.InvalidPath)
+        assert !std.sys.Fs.exists(dst)?
+        assert !std.sys.Fs.exists("$src/new")?
+        assert std.sys.Fs.read_link(link)? == src
+    }
+}
