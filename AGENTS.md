@@ -35,7 +35,8 @@ Treat a fork file as untouched only on a full manifest row. Compare bytes otherw
 Before any lease operation, `require_lease` must match device, inode and `lease_id`.
 Remove directories only through `trash_entry` with the identity that you checked. It
 checks the identity again under a `.bcow-held-*` name before the entry becomes trash,
-and puts a stranger back with the no-replace rename. Never let the reaper take that name.
+and puts a stranger back with the no-replace rename. `reap_dead_leases` must skip that
+name before it looks at leftovers or leases: a held stranger can carry a ripe lease.
 A name alone never makes an entry ours: check its kind too. Lease markers are regular
 files in the root, and staging and trash entries are directories.
 In a splice, a blocked parent path is an error, not a missing entry. Ask the directory

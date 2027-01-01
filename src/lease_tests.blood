@@ -244,6 +244,41 @@ test "a held entry never replaces another one and no reaper takes it" {
     }
 }
 
+test "the reaper keeps held checkouts that carry an expired or a dead lease" {
+    provide { std.sys.Host, std.os.Libc, CowSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-held-lease")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        let parent = directory(root)?
+        defer std.os.DirFd.close_quiet(move parent)
+        let expired = "$HELD_PREFIX${own_pid()}-1"
+        let dead = "$HELD_PREFIX$DEAD_PID-2"
+        plant_lease("$root/$expired", own_pid(), 1000)?
+        plant_lease("$root/$dead", DEAD_PID, 9999)?
+        // The path is taken again, so each replacement stays under its held name.
+        std.sys.Fs.make_dir_all("$root/work")?
+        for held in [expired.clone(), dead.clone()] {
+            let .Err(e) = try put_back(parent, held, "work") else { assert false; return }
+            assert lease_error(e.code) == .AlreadyExists
+        }
+        // Both leases are valid and ripe. Only the name protects these directories.
+        let old = directory("$root/$expired")?
+        defer std.os.DirFd.close_quiet(move old)
+        assert lease_state(old, 10000, 0)? == .Expired
+        let gone = directory("$root/$dead")?
+        defer std.os.DirFd.close_quiet(move gone)
+        assert lease_state(gone, 10000, 0)? == .Dead
+        assert reap_dead_leases(root, 10000, 0)? == ReapStats {}
+        assert reap_dead_leases(root, 10000, std.u64.MAX)? == ReapStats {}
+        for held in [expired.clone(), dead.clone()] { assert std.sys.Fs.read_text("$root/$held/sub/data")? == "x" }
+        // Back under an ordinary name, the same leases count again.
+        std.sys.Fs.rename("$root/$expired", "$root/a")?
+        std.sys.Fs.rename("$root/$dead", "$root/b")?
+        assert reap_dead_leases(root, 10000, 0)? == ReapStats { dead: 1, expired: 1 }
+        assert names_in(root)? == ["work"]
+    }
+}
+
 test "a release that races a swap keeps the replacement" {
     provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcow-swap-race")?

@@ -294,14 +294,15 @@ let swept = bcow.reap_dead_leases("work", now_ms, 3600000)?
   different directory in between, that directory goes back to its path and the call
   fails with `NotFound`. If the path is taken again by then, nothing is replaced or
   deleted: the call fails with `AlreadyExists`, and the directory stays beside the path
-  as `.bcow-held-<pid>-<nonce>`. The reaper never removes a directory for that name, so
-  look inside and remove or rename it yourself. A crash at that moment can leave one too.
+  as `.bcow-held-<pid>-<nonce>`. The reaper never removes a directory with that name, even
+  if it carries a dead or expired lease, so look inside and remove or rename it yourself.
+  A crash at that moment can leave one too.
 - `reap_dead_leases(dir, now_ms, max_age_ms)` looks at the directories directly
   below `dir`. It removes a leased checkout if its process is gone or its lease is
   older than `max_age_ms`, even if that process still runs. Renew long jobs, or pass
   `std.u64.MAX` to ignore age. It also removes `.bcow-acq-*` and `.bcow-trash-*`
   directories of dead processes. Files and links with such names stay, and so do
-  directories without a valid lease.
+  directories without a valid lease. It skips `.bcow-held-*` and does not count them.
 - The marker holds the inode of its directory and the `lease_id`. A copy of a leased
   checkout is therefore not leased, and pool slots and cache clones leave markers out.
 - Process ids mean something only inside one PID namespace. Do not run the reaper

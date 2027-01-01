@@ -2,7 +2,7 @@ namespace bcow
 
 priv const LEASE_PREFIX: str = ".bcow-lease."
 priv const DROP_PREFIX: str = ".bcow-trash-"
-// Entries under this name are not proven to be ours yet, so no reaper removes them for it.
+// Entries under this name are not proven to be ours, so the reaper never removes them.
 priv const HELD_PREFIX: str = ".bcow-held-"
 priv const MAX_PID: u64 = 2147483647
 
@@ -371,8 +371,10 @@ pub fn CheckoutLease.release(move lease: CheckoutLease)
 
 /// Remove the leased checkouts directly below `dir` whose process is gone or whose
 /// lease is older than `max_age_ms`, plus staging and trash directories of dead
-/// processes. Files, links and directories without a valid lease are never touched. Pass
-/// `std.u64.MAX` to ignore age. Every user of `dir` must share one PID namespace.
+/// processes. Files, links and directories without a valid lease are never touched, and
+/// neither are `.bcow-held-*` directories, even with a dead or expired lease. They do not
+/// count in the stats. Pass `std.u64.MAX` to ignore age. Every user of `dir` must share
+/// one PID namespace.
 pub fn reap_dead_leases(dir: str, now_ms: u64, max_age_ms: u64) -> ReapStats
     needs { std.os.Libc, CowSys, std.sys.Fs } fails { CowError }
 {
@@ -382,6 +384,8 @@ pub fn reap_dead_leases(dir: str, now_ms: u64, max_age_ms: u64) -> ReapStats
         let parent = directory(dir)?
         defer std.os.DirFd.close_quiet(move parent)
         for name in list_dir_names(parent)? {
+            // A held directory can be a stranger's checkout, whatever lease it carries.
+            if name.starts_with(HELD_PREFIX) { continue }
             if leftover_pid(name) is .Some(pid) {
                 // bcow stages and trashes directories only. A file or link of that name is not ours.
                 let .Ok(st) = try metadata(parent, name) else { continue }
