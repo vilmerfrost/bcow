@@ -544,13 +544,18 @@ priv fn replace_empty_dir(dest_parent: std.os.DirFd, stage_name: str, leaf: str,
     dest_parent.rename_at_bytes(stage_name, dest_parent, leaf)?
 }
 
-// Without a no-replace rename, an exclusive mkdir reserves the name first.
+// Without a no-replace rename, an exclusive mkdir reserves the name first. If the umask takes
+// the read permission, the placeholder cannot be opened and stays behind, still empty. Nothing
+// proves that the entry is ours then, so it must not be removed.
 priv fn publish_over_placeholder(dest_parent: std.os.DirFd, stage_name: str, leaf: str)
     needs { std.os.Libc } fails { std.os.Errno }
 {
     dest_parent.mkdir_at_bytes(leaf, 448u32)?
     let pin = dest_parent.open_dir_at_nofollow(leaf)?
     defer std.os.DirFd.close_quiet(move pin)
+    // The umask can also take the search permission, which the checks below need.
+    if !lists_nothing(pin)? { fail std.os.Errno { code: std.os.EEXIST } }
+    std.os.fchmod(pin.raw_fd(), 448u32)?
     match try replace_empty_dir(dest_parent, stage_name, leaf, pin) {
         .Ok(_) => {},
         .Err(e) => {

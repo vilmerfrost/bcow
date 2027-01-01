@@ -24,6 +24,7 @@ test "lease markers parse in one spelling only" {
     }
     assert leftover_pid(".bcow-trash-7-9") == .Some(7)
     assert leftover_pid(".bcow-acq-7-9") == .Some(7)
+    assert leftover_pid(".bcow-stage-7-9") == .Some(7)
     for bad in [".bcow-trash-7", ".bcow-trash-x-9", ".bcow-trash-7-9-1", ".bcow-trash-0-1", ".stage-7-9", "trash"] {
         assert leftover_pid(bad).is_none()
     }
@@ -105,9 +106,10 @@ test "the reaper removes dead and expired checkouts and nothing else" {
         std.sys.Fs.make_dir_all("$root/.bcow-trash-$DEAD_PID-1/x")?
         std.sys.Fs.make_dir_all("$root/.bcow-acq-$DEAD_PID-2/x")?
         std.sys.Fs.make_dir_all("$root/.bcow-acq-${own_pid()}-3/x")?
+        std.sys.Fs.create_dir("$root/.bcow-stage-$DEAD_PID-4")?
 
         let stats = reap_dead_leases(root, 10000, 5000)?
-        assert stats == ReapStats { live: 1, dead: 1, expired: 1, leftovers: 2 }
+        assert stats == ReapStats { live: 1, dead: 1, expired: 1, leftovers: 3 }
         assert names_in(root)? == [".bcow-acq-${own_pid()}-3", "alias", "alive", "copy", "forged", "plain-file", "project"]
         assert std.sys.Fs.read_text("$root/copy/sub/data")? == "x"
         // Age does not matter at the maximum.

@@ -213,9 +213,14 @@ clone made. If another process moved that directory away and put a different one
 destination, the replacement stays, and so does the partial tree at its new place.
 Apart from that, only a crash can leave a partial destination. If the cleanup finds the
 replacement only after its own rename, the `.bcow-held-*` rule for leases below applies.
-New directories get full access for their owner while the walker fills them, so a umask
-that takes search or write permission from the owner does no harm. Under a umask that takes
-read permission, the clone fails with `Io { code: EACCES }` and leaves nothing behind.
+Each new directory starts under a private name `.bcow-stage-<pid>-<nonce>` beside its final
+name. It moves to the final name only when it is open and its identity is checked. That move
+never replaces anything, so an entry that takes the final name first stays as it is, and the
+clone fails with `AlreadyExists`. New directories get full access for their owner while the
+walker fills them, so a umask that takes permissions from the owner does no harm.
+Filesystems without a no-replace rename reserve the final name with an empty directory.
+There, a umask that takes read permission makes the clone fail with `Io { code: EACCES }`,
+and that empty directory can stay. A crash can leave an empty `.bcow-stage-*` directory.
 Use a stable source when you need a consistent snapshot across files.
 
 ## Prewarmed CoW pool and isolated cache helpers
@@ -307,8 +312,8 @@ let swept = bcow.reap_dead_leases("work", now_ms, 3600000)?
 - `reap_dead_leases(dir, now_ms, max_age_ms)` looks at the directories directly
   below `dir`. It removes a leased checkout if its process is gone or its lease is
   older than `max_age_ms`, even if that process still runs. Renew long jobs, or pass
-  `std.u64.MAX` to ignore age. It also removes `.bcow-acq-*` and `.bcow-trash-*`
-  directories of dead processes. Files and links with such names stay, and so do
+  `std.u64.MAX` to ignore age. It also removes `.bcow-acq-*`, `.bcow-stage-*` and
+  `.bcow-trash-*` directories of dead processes. Files and links with such names stay, and so do
   directories without a valid lease. It skips `.bcow-held-*` and does not count them.
   Several reapers can run at once. A checkout that another one removes first is not
   counted and is not an error. A dead or expired checkout that someone else has locked,
@@ -371,6 +376,9 @@ bcow.discard_fork("attempt")?
   stable storage. Keep the fork quiet during a splice, and do not write to the same
   target files at the same moment. If the process is killed or the undo itself fails
   (`RollbackIncomplete`), the replaced files are in `.bcow-splice-*` in the target.
+- New directories in the target are usable by their owner during the splice, whatever the
+  umask says, and get the mode from the fork at the end. A parent directory that the target
+  lost comes back with mode `0755` minus the umask, but the owner always keeps full access.
 - Links that the fork added are recreated verbatim. Sockets, pipes, devices and names
   outside UTF-8 count as `unsupported`, and `splice_fork` refuses such a fork.
 - `discard_fork` renames the fork away in one step and then removes it, including
@@ -406,7 +414,8 @@ parallel failure order and a 256-file nested tree. Seeded property tests compare
 `diff_fork` and `splice_fork` with plain snapshots of random edits, and race tests
 check that every contested destination has one winner. `src/fork_id_tests.blood` replaces
 removed forks by other directories and also gives them the old inode number. Run it on ext4
-too, where the kernel recycles inode numbers by itself. It clones under hostile umasks as
-well, which is why `package.blood` lists the symbol `umask`. The library never calls it.
+too, where the kernel recycles inode numbers by itself. It clones, forks and splices under
+hostile umasks as well, which is why `package.blood` lists the symbol `umask`. The library
+never calls it.
 
 MIT licensed.

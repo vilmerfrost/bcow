@@ -15,7 +15,8 @@ priv fn recycle_inode(parent: std.os.DirFd, root: str, leaf: str) -> str
 priv fn leftovers_in(path: str) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
     let count = 0u64
     for name in names_in(path)? {
-        if name.starts_with(HELD_PREFIX) || name.starts_with(DROP_PREFIX) || name.starts_with(ACQ_STAGE_PREFIX) { count = count + 1 }
+        if name.starts_with(HELD_PREFIX) || name.starts_with(DROP_PREFIX) ||
+            name.starts_with(ACQ_STAGE_PREFIX) || name.starts_with(NEW_PREFIX) { count = count + 1 }
     }
     count
 }
@@ -200,7 +201,44 @@ test "a fork without any permissions left can still be discarded" {
 // The umask belongs to the process, and every test runs in its own one.
 priv extern service UmaskSys { fn umask(mask: u32) -> u32 = "umask" }
 
-test "a clone under a hostile umask is complete or leaves nothing behind" {
+// Only the action runs under `mask`. Everything around it uses the ordinary umask.
+priv fn under_umask<T>(mask: u32, action: () -> T) -> T needs { UmaskSys } {
+    let old = UmaskSys.umask(mask) & 511u32
+    let outcome = action()
+    let _ = UmaskSys.umask(old)
+    outcome
+}
+
+test "a filesystem without a no-replace rename keeps strangers and copes with the umask" {
+    provide { std.sys.Host, std.os.Libc, CowSys, UmaskSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-placeholder")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        let parent = directory(root)?
+        defer std.os.DirFd.close_quiet(move parent)
+        for mask in [64u32, 128u32, 192u32] {
+            std.sys.Fs.create_dir("$root/stage")?
+            let id = metadata(parent, "stage")?.file_id()
+            assert under_umask(mask) { => try publish_over_placeholder(parent, "stage", "new") }.is_ok()
+            assert metadata(parent, "new")?.file_id() == id && names_in(root)? == ["new"]
+            std.sys.Fs.create_dir("$root/stage")?
+            assert (try publish_over_placeholder(parent, "stage", "new")) == .Err(std.os.Errno { code: std.os.EEXIST })
+            assert metadata(parent, "new")?.file_id() == id
+            wipe(root)?
+        }
+        // Nobody can prove whose directory this is, so it stays.
+        std.sys.Fs.create_dir("$root/stage")?
+        let locked = under_umask(256u32) { => try publish_over_placeholder(parent, "stage", "new") }
+        assert locked == .Err(std.os.Errno { code: std.os.EACCES })
+        assert names_in(root)? == ["new", "stage"]
+        wipe(root)?
+    }
+}
+
+// The owner loses search, write, both, read, and then everything.
+priv fn hostile_masks() -> Vec<u32> { [64u32, 128u32, 192u32, 256u32, 448u32] }
+
+test "clones, forks and splices are complete under a hostile umask" {
     provide { std.sys.Host, std.os.Libc, CowSys, UmaskSys, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcow-umask")?
         defer std.r#test.TempDir.close(move tmp)?
@@ -212,71 +250,74 @@ test "a clone under a hostile umask is complete or leaves nothing behind" {
         let _ = fork(b.slot, "$root/work")?
         std.sys.write_text("$root/work/top", "from the fork")?
         let _ = acquire_checkout(b.spec, "fp", "$root/target", "$root/src", 1100)?
-        let intact = snapshot("$root/target")?
         let names = names_in(root)?
-        // The owner loses search, write, both, read, and then everything.
-        for mask in [64u32, 128u32, 192u32, 256u32, 448u32] {
-            let old = UmaskSys.umask(mask) & 511u32
-            let plain = try clone_tree("$root/src", "$root/out", [], true)
-            let picked = try clone_tree_where("$root/src", "$root/out2", true) { _, _ => true }
-            let spliced = try splice_fork(b.slot, "$root/work", "$root/target", true)
-            let _ = UmaskSys.umask(old)
-            if mask < 256u32 {
-                assert plain.is_ok() && picked.is_ok() && spliced.is_ok()
-                for out in ["out", "out2"] {
-                    assert snapshot("$root/$out")? == want
-                    wipe("$root/$out")?
-                    std.sys.Fs.remove_tree("$root/$out")?
-                }
-                std.sys.write_text("$root/target/top", "top level")?
-            } else {
-                let refused = CowError.Io { code: std.os.EACCES }
-                assert plain == .Err(refused) && picked == .Err(refused)
-                assert spliced == .Err(ForkError.Cow { error: refused })
+        for mask in hostile_masks() {
+            let plain = under_umask(mask) { => try clone_tree("$root/src", "$root/out", [], true) }
+            let picked = under_umask(mask) { => try clone_tree_where("$root/src", "$root/out2", true) { _, _ => true } }
+            let spliced = under_umask(mask) { => try splice_fork(b.slot, "$root/work", "$root/target", true) }
+            assert plain.is_ok() && picked.is_ok() && spliced.is_ok()
+            for out in ["out", "out2"] {
+                assert snapshot("$root/$out")? == want
+                wipe("$root/$out")?
+                std.sys.Fs.remove_tree("$root/$out")?
             }
-            assert names_in(root)? == names && snapshot("$root/target")? == intact
+            assert std.sys.Fs.read_text("$root/target/top")? == "from the fork"
+            std.sys.write_text("$root/target/top", "top level")?
+            assert snapshot("$root/target")? == want
+
+            // The files that bcow writes for itself stay readable, so the fork can go again.
+            let forked = under_umask(mask) { => try fork(b.slot, "$root/spare") }
+            assert forked.is_ok() && snapshot("$root/spare")? == want
+            let gone = under_umask(mask) { => try discard_fork("$root/spare") }
+            assert gone.is_ok() && names_in(root)? == names
         }
     }
 }
 
-test "a directory that the umask locked is opened or taken away" {
-    provide { std.sys.Host, std.os.Libc, CowSys } {
-        let tmp = std.r#test.TempDir.with_prefix("bcow-locked-new")?
+test "a splice creates directories under a hostile umask and can undo it" {
+    provide { std.sys.Host, std.os.Libc, CowSys, UmaskSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-umask-splice")?
         defer std.r#test.TempDir.close(move tmp)?
         let root = tmp.path().clone()
-        let parent = directory(root)?
-        defer std.os.DirFd.close_quiet(move parent)
-        // What mkdir with mode 0700 leaves under the umasks 0100, 0200 and 0300.
-        for mode in [384u32, 320u32, 256u32] {
-            std.sys.Fs.create_dir("$root/new")?
-            chmod_path("$root/new", mode)?
-            let made = open_created(parent, "new")?
-            defer std.os.DirFd.close_quiet(move made)
-            assert (std.sys.Fs.lstat("$root/new")?.mode & 511u16) == 448u16
-            parent.unlink_at("new", std.os.AT_REMOVEDIR)?
-        }
-        // Without read permission it cannot be opened, so it goes. A full one is not ours.
-        std.sys.Fs.create_dir("$root/new")?
-        chmod_path("$root/new", 192u32)?
-        for (leaf, mode) in [("search", 384u32), ("read", 192u32)] {
-            std.sys.Fs.create_dir("$root/$leaf")?
-            std.sys.write_text("$root/$leaf/precious", "keep")?
-            chmod_path("$root/$leaf", mode)?
-        }
-        for (leaf, code) in [("new", std.os.EACCES), ("search", std.os.EEXIST), ("read", std.os.EACCES)] {
-            match try open_created(parent, leaf) {
-                .Ok(wrong) => {
-                    std.os.DirFd.close_quiet(move wrong)
-                    assert false
-                },
-                .Err(e) => assert e.code == code,
-            }
-        }
-        assert names_in(root)? == ["read", "search"]
-        assert (std.sys.Fs.lstat("$root/search")?.mode & 511u16) == 384u16
-        for leaf in ["read", "search"] {
-            set_mode_at(parent, leaf, 448u32)?
-            assert std.sys.Fs.read_text("$root/$leaf/precious")? == "keep"
+        defer wipe(root)?
+        std.sys.Fs.make_dir_all("$root/src/old")?
+        std.sys.Fs.make_dir_all("$root/src/kept/deep")?
+        std.sys.write_text("$root/src/kept/deep/file", "slot")?
+        let b = bench(root)?
+        let _ = fork(b.slot, "$root/work")?
+        std.sys.Fs.make_dir_all("$root/work/new/inner")?
+        std.sys.write_text("$root/work/new/value", "fork")?
+        std.sys.write_text("$root/work/new/inner/leaf", "fork")?
+        chmod_path("$root/work/new/inner", 365u32)?
+        chmod_path("$root/work/new", 488u32)?
+        std.sys.Fs.remove_tree("$root/work/old")?
+        let want = snapshot("$root/work")?
+
+        // This fork also changes a file below directories that the target lost, and one that
+        // ends in a file that nobody can read, which stops the splice late.
+        let _ = fork(b.slot, "$root/deep")?
+        std.sys.write_text("$root/deep/kept/deep/file", "fork")?
+        let _ = fork(b.slot, "$root/bad")?
+        std.sys.Fs.remove_tree("$root/bad/old")?
+        std.sys.Fs.create_dir("$root/bad/new")?
+        std.sys.write_text("$root/bad/new/value", "unreadable")?
+        chmod_path("$root/bad/new/value", 0u32)?
+
+        for mask in hostile_masks() {
+            let target = "$root/target-$mask"
+            let _ = acquire_checkout(b.spec, "fp", target, "$root/src", 1100)?
+            let before = snapshot(target)?
+            let refused = under_umask(mask) { => try splice_fork(b.slot, "$root/bad", target, true) }
+            assert refused == .Err(ForkError.Cow { error: .Io { code: std.os.EACCES } })
+            assert snapshot(target)? == before
+
+            let done = under_umask(mask) { => try splice_fork(b.slot, "$root/work", target, true) }
+            assert done is .Ok(receipt) && receipt.added == 4 && receipt.deleted == 1
+            assert snapshot(target)? == want
+
+            std.sys.Fs.remove_tree("$target/kept")?
+            let forced = under_umask(mask) { => try splice_fork(b.slot, "$root/deep", target, false) }
+            assert forced.is_ok() && std.sys.Fs.read_text("$target/kept/deep/file")? == "fork"
         }
     }
 }

@@ -1,6 +1,8 @@
 namespace bcow
 
 priv const MAX_LINK_BYTES: u64 = 4096
+// A new directory has this private name until it is open and checked.
+priv const NEW_PREFIX: str = ".bcow-stage-"
 
 @derive(Copy, Eq, Show)
 pub enum CloneMode { NativeCow, ByteCopy }
@@ -105,9 +107,13 @@ priv fn fresh_name() -> str needs { std.sys.Fs } {
     ".bcow-$pid-$nonce"
 }
 
+// The umask can make the new file unreadable for its owner, so the mode is set again.
 priv fn create(dir: std.os.DirFd, name: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
     let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
-    dir.open_at_bytes(name, flags, 384u32)?
+    let fd = dir.open_at_bytes(name, flags, 384u32)?
+    errdefer std.os.close_quiet(move fd)
+    std.os.fchmod(fd.borrow().raw_fd(), 384u32)?
+    move fd
 }
 
 priv fn copy_bytes(src: std.os.Fd, dst: std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
@@ -369,29 +375,69 @@ priv fn with_roots<T>(src_dir: str, dst_dir: str,
     } catch { std.os.Errno { code } => fail classify(code) }
 }
 
-// Open the directory that mkdir just made. mkdir returns no descriptor, so an entry that
-// was swapped in right after it can answer here. Ours is empty. Anything else stays.
-// The umask can take permissions from the owner too. Without search permission, the open
-// works but nothing inside does, so the mode is set on the descriptor. Without read
-// permission, there is no descriptor. Then rmdir takes the directory away, if it is empty.
-priv fn open_created(parent: std.os.DirFd, name: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
-    let dir = match try parent.open_dir_at_nofollow(name) {
-        .Ok(found) => move found,
-        .Err(e) => {
-            if e.code == std.os.EACCES { best_effort(try parent.unlink_at(name, std.os.AT_REMOVEDIR)) }
-            fail e
-        },
-    }
+// A new directory that its owner can use, whatever the umask says. It is returned open.
+// mkdir returns no descriptor, so under its final name the entry could be swapped before it
+// is open. It gets a private name first. Only when it is open and checked does it move to
+// `name`, which must be free. An entry that already has that name is never touched.
+// `staged` runs between mkdir and the open, so that tests can swap entries there.
+priv fn make_dir_via(parent: std.os.DirFd, name: str, mode: u32, staged: str -> ()) -> std.os.DirFd
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno }
+{
+    if (try metadata(parent, name)).is_ok() { fail std.os.Errno { code: std.os.EEXIST } }
+    let (pid, nonce) = std.sys.Fs.temp_seed("bcow-stage")
+    let stage = "$NEW_PREFIX$pid-$nonce"
+    parent.mkdir_at_bytes(stage, mode)?
+    let made = metadata(parent, stage)?
+    errdefer best_effort(try drop_empty(parent, stage, made.file_id()))
+    staged(stage)
+    let dir = open_staged(parent, stage, made)?
     errdefer std.os.DirFd.close_quiet(move dir)
-    if !lists_nothing(dir)? { fail std.os.Errno { code: std.os.EEXIST } }
-    std.os.fchmod(dir.raw_fd(), 448u32)?
+    publish_new_dir(parent, stage, name)?
+    if !still_names(parent, name, made.file_id())? { fail std.os.Errno { code: std.os.EEXIST } }
     move dir
 }
 
-// A new directory with full access for its owner, whatever the umask says.
-priv fn make_private_dir(parent: std.os.DirFd, name: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
-    parent.mkdir_at_bytes(name, 448u32)?
-    open_created(parent, name)?
+priv fn make_dir(parent: std.os.DirFd, name: str, mode: u32) -> std.os.DirFd
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno }
+{
+    make_dir_via(parent, name, mode) { _ => }?
+}
+
+priv fn make_private_dir(parent: std.os.DirFd, name: str) -> std.os.DirFd
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno }
+{
+    make_dir(parent, name, 448u32)?
+}
+
+// Without read permission there is no descriptor to change the mode on, so the change goes
+// by name. Only the private name `stage` is safe enough for that.
+priv fn open_staged(parent: std.os.DirFd, stage: str, made: std.sys.Stat) -> std.os.DirFd
+    needs { std.os.Libc, CowSys } fails { std.os.Errno }
+{
+    let swapped = std.os.Errno { code: std.os.EEXIST }
+    if !still_names(parent, stage, made.file_id())? { fail swapped }
+    if (permissions(made) & 448u32) != 448u32 { set_mode_at(parent, stage, permissions(made) | 448u32)? }
+    let dir = parent.open_dir_at_nofollow(stage)?
+    errdefer std.os.DirFd.close_quiet(move dir)
+    if metadata(dir, ".")?.file_id() != made.file_id() || !lists_nothing(dir)? { fail swapped }
+    move dir
+}
+
+priv fn publish_new_dir(parent: std.os.DirFd, stage: str, name: str) needs { std.os.Libc, CowSys } fails { std.os.Errno } {
+    let .Err(refusal) = try put_back(parent, stage, name) else { return }
+    if refusal.code != std.os.ENOSYS && refusal.code != std.os.EINVAL && refusal.code != std.os.ENOTSUP { fail refusal }
+    // This filesystem has no no-replace rename.
+    publish_over_placeholder(parent, stage, name) catch {
+        std.os.Errno { code } => {
+            let taken = code == std.os.EAGAIN || code == std.os.ENOTEMPTY || code == std.os.ENOTDIR
+            fail std.os.Errno { code: if taken { std.os.EEXIST } else { code } }
+        },
+    }
+}
+
+// Remove the empty directory `made`, if `name` still names it.
+priv fn drop_empty(parent: std.os.DirFd, name: str, made: Option<std.sys.FileId>) needs { std.os.Libc } fails { std.os.Errno } {
+    if still_names(parent, name, made)? { parent.unlink_at(name, std.os.AT_REMOVEDIR)? }
 }
 
 // A walk that fails after creating its root removes everything it made. An

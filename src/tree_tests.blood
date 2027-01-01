@@ -117,24 +117,49 @@ test "a failed clone never removes a directory that took its destination" {
 }
 
 test "an entry swapped in right after mkdir is neither filled nor removed" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, CowSys } {
         let tmp = std.r#test.TempDir.with_prefix("bcow-created")?
         defer std.r#test.TempDir.close(move tmp)?
-        std.sys.Fs.make_dir_all(tmp.join("fresh")?)?
-        std.sys.Fs.make_dir_all(tmp.join("taken/deep")?)?
-        let parent = directory(tmp.path())?
+        let root = tmp.path().clone()
+        let parent = directory(root)?
         defer std.os.DirFd.close_quiet(move parent)
-        let fresh = open_created(parent, "fresh")?
+        // The stranger is empty or full, and its mode is open, unsearchable, unreadable or none.
+        // It takes the destination name, or the private name after ours was moved away.
+        for at_stage in [false, true] {
+            for full in [false, true] {
+                for mode in [448u32, 384u32, 192u32, 0u32] {
+                    std.sys.Fs.create_dir("$root/stranger")?
+                    if full { std.sys.write_text("$root/stranger/precious", "keep")? }
+                    let id = metadata(parent, "stranger")?.file_id()
+                    chmod_path("$root/stranger", mode)?
+                    let spot = "new"
+                    let swapped = false
+                    let outcome = try make_dir_via(parent, "new", 448u32) { stage =>
+                        if at_stage { spot = stage.clone() }
+                        swapped = (!at_stage || (try std.sys.Fs.rename("$root/$stage", "$root/aside")).is_ok()) &&
+                            (try std.sys.Fs.rename("$root/stranger", "$root/$spot")).is_ok()
+                    }
+                    match move outcome {
+                        .Ok(wrong) => {
+                            std.os.DirFd.close_quiet(move wrong)
+                            assert false
+                        },
+                        .Err(e) => assert e.code == std.os.EEXIST,
+                    }
+                    let now = metadata(parent, spot)?
+                    assert swapped && now.file_id() == id && permissions(now) == mode
+                    assert names_in(root)? == if at_stage { [spot.clone(), "aside"] } else { ["new"] }
+                    set_mode_at(parent, spot, 448u32)?
+                    assert names_in("$root/$spot")? == if full { ["precious"] } else { [] }
+                    wipe(root)?
+                }
+            }
+        }
+        // Without a swap, the open directory is the one under the name, and no other name stays.
+        let fresh = make_private_dir(parent, "fresh")?
         defer std.os.DirFd.close_quiet(move fresh)
         assert metadata(fresh, ".")?.file_id() == metadata(parent, "fresh")?.file_id()
-        match try open_created(parent, "taken") {
-            .Ok(wrong) => {
-                std.os.DirFd.close_quiet(move wrong)
-                assert false
-            },
-            .Err(e) => assert classify(e.code) == .AlreadyExists,
-        }
-        assert names_in("${tmp.path()}/taken")? == ["deep"]
+        assert names_in(root)? == ["fresh"]
     }
 }
 

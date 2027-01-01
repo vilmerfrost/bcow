@@ -37,7 +37,10 @@ A directory is a fork only if its root file `.bcow-fork-id` holds the `fork_id` 
 manifest. Device and inode never prove it, because ext4 recycles inode numbers and nobody
 keeps a fork open. Remove forks only through `trash_fork`, which checks the id under the
 `.bcow-held-*` name. Hide that file only as a regular file in the root (`is_own_marker`).
-Create directories that bcow fills through `make_private_dir`, which survives any umask.
+Create directories that bcow fills through `make_private_dir` or `make_dir`, which survive any
+umask. Both open and check the directory under `.bcow-stage-*` and only then publish it with
+the no-replace rename. Never `mkdir` a final name and open it afterwards, and never remove or
+chmod a final name because an open failed: the entry there can be a stranger by then.
 Before any lease operation, `require_lease` must match device, inode and `lease_id`.
 Remove directories only through `trash_entry` with the identity that you checked. It
 checks the identity again under a `.bcow-held-*` name before the entry becomes trash,
