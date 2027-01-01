@@ -1,0 +1,137 @@
+namespace bcow
+
+priv struct Bench { spec: PoolSpec, slot: PoolSlot }
+
+priv fn bench(root: str) -> Bench
+    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
+{
+    let spec = PoolSpec { pool_root: "$root/pool", cache_key: "p", max_entries: 2, ttl_ms: 60000 }
+    let slot = seed_slot(spec, "$root/src", "fp", 1000)?
+    Bench { spec, slot }
+}
+
+test "user entries named like a lease marker survive a fork and a splice" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-lookalike")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$root/src/.bcow-lease.12.345/deep")?
+        std.sys.write_text("$root/src/.bcow-lease.12.345/deep/data", "mine")?
+        std.sys.Fs.make_dir_all("$root/src/sub/.bcow-lease.1.2")?
+        std.sys.write_text("$root/src/sub/.bcow-lease.3.4", "nested")?
+        let b = bench(root)?
+        let _ = fork(b.slot, "$root/work")?
+        // The fork's own lease is a root file and stays invisible.
+        let _ = lease_checkout("$root/work", 5)?
+        let delta = diff_fork(b.slot, "$root/work")?
+        assert delta.added.is_empty() && delta.modified.is_empty() && delta.deleted.is_empty() && delta.is_empty()
+        let _ = acquire_checkout(b.spec, "fp", "$root/target", "$root/src", 1100)?
+        let before = snapshot("$root/target")?
+        assert before.lookup(".bcow-lease.12.345/deep/data") is .Some(_)
+        for check in [true, false] {
+            assert splice_fork(b.slot, "$root/work", "$root/target", check)?.deleted == 0
+            assert snapshot("$root/target")? == before
+        }
+        // Real changes below such names are seen like any other.
+        std.sys.Fs.remove("$root/work/.bcow-lease.12.345/deep/data")?
+        std.sys.Fs.make_dir_all("$root/work/.bcow-lease.6.7")?
+        let changed = diff_fork(b.slot, "$root/work")?
+        assert paths_of(changed.deleted) == [".bcow-lease.12.345/deep/data"]
+        assert paths_of(changed.added) == [".bcow-lease.6.7"]
+    }
+}
+
+test "a rename that changes only the case is no conflict" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-case")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        defer wipe(root)?
+        std.sys.Fs.make_dir_all("$root/src/dir/sub")?
+        std.sys.write_text("$root/src/item", "one")?
+        std.sys.write_text("$root/src/dir/leaf", "two")?
+        std.sys.write_text("$root/src/dir/sub/x", "three")?
+        let b = bench(root)?
+        let _ = fork(b.slot, "$root/work")?
+        std.sys.Fs.rename("$root/work/item", "$root/work/Item")?
+        std.sys.Fs.rename("$root/work/dir/leaf", "$root/work/dir/LEAF")?
+        std.sys.Fs.rename("$root/work/dir/sub", "$root/work/dir/Sub")?
+        let want = snapshot("$root/work")?
+        for check in [true, false] {
+            let target = "$root/target-$check"
+            let _ = acquire_checkout(b.spec, "fp", target, "$root/src", 1100)?
+            let done = splice_fork(b.slot, "$root/work", target, check)?
+            assert done.added == 4 && done.deleted == 4 && done.modified == 0
+            assert snapshot(target)? == want
+            assert names_in(target)? == ["Item", "dir"] && names_in("$target/dir")? == ["LEAF", "Sub"]
+        }
+
+        // A changed target still conflicts.
+        let _ = acquire_checkout(b.spec, "fp", "$root/edited", "$root/src", 1100)?
+        std.sys.write_text("$root/edited/item", "someone else")?
+        let .Err(.Conflict { paths }) = try splice_fork(b.slot, "$root/work", "$root/edited", true) else { assert false; return }
+        assert paths == ["item"]
+        // So does one that already uses the new name, also as a hard link to the old file.
+        let _ = acquire_checkout(b.spec, "fp", "$root/taken", "$root/src", 1100)?
+        if std.sys.Fs.exists("$root/taken/Item")? {
+            std.sys.Fs.rename("$root/taken/item", "$root/taken/Item")?
+        } else {
+            std.sys.Fs.link_os(std.path.OsPath.from_str("$root/taken/item"), std.path.OsPath.from_str("$root/taken/Item"))?
+        }
+        let held = snapshot("$root/taken")?
+        let .Err(.Conflict { paths }) = try splice_fork(b.slot, "$root/work", "$root/taken", true) else { assert false; return }
+        assert paths == ["Item"] && snapshot("$root/taken")? == held
+
+        // A later failure brings the old spelling back.
+        let _ = acquire_checkout(b.spec, "fp", "$root/undone", "$root/src", 1100)?
+        let intact = snapshot("$root/undone")?
+        std.sys.write_text("$root/work/zz", "unreadable")?
+        chmod_path("$root/work/zz", 0u32)?
+        assert (try splice_fork(b.slot, "$root/work", "$root/undone", true)) is .Err(.Cow { .. })
+        assert snapshot("$root/undone")? == intact
+    }
+}
+
+test "a deletion below a link or a file fails and one below nothing does not" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-below")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$root/src/dir/sub")?
+        std.sys.write_text("$root/src/dir/sub/gone", "x")?
+        std.sys.write_text("$root/src/dir/stay", "x")?
+        let b = bench(root)?
+        let _ = fork(b.slot, "$root/work")?
+        std.sys.Fs.remove("$root/work/dir/sub/gone")?
+        std.sys.Fs.make_dir_all("$root/outside/sub")?
+        std.sys.write_text("$root/outside/sub/gone", "x")?
+
+        // The link replaces the parent directory itself or one above it.
+        for at in ["dir/sub", "dir"] {
+            let target = "$root/linked-${at.len()}"
+            let _ = acquire_checkout(b.spec, "fp", target, "$root/src", 1100)?
+            std.sys.Fs.remove_tree("$target/$at")?
+            std.sys.Fs.symlink(if at == "dir" { "$root/outside" } else { "$root/outside/sub" }, "$target/$at")?
+            let held = snapshot(target)?
+            assert (try splice_fork(b.slot, "$root/work", target, false)) == .Err(ForkError.Cow { error: .Symlink })
+            assert (try splice_fork(b.slot, "$root/work", target, true)) == .Err(ForkError.Conflict { paths: ["dir/sub/gone"] })
+            assert snapshot(target)? == held
+        }
+        assert std.sys.Fs.read_text("$root/outside/sub/gone")? == "x"
+
+        let _ = acquire_checkout(b.spec, "fp", "$root/filed", "$root/src", 1100)?
+        std.sys.Fs.remove_tree("$root/filed/dir")?
+        std.sys.write_text("$root/filed/dir", "a file now")?
+        for check in [true, false] {
+            assert (try splice_fork(b.slot, "$root/work", "$root/filed", check)) ==
+                .Err(ForkError.Conflict { paths: ["dir/sub/gone"] })
+        }
+        assert std.sys.Fs.read_text("$root/filed/dir")? == "a file now"
+
+        // Nothing there at all: an unchecked splice has nothing to do.
+        let _ = acquire_checkout(b.spec, "fp", "$root/bare", "$root/src", 1100)?
+        std.sys.Fs.remove_tree("$root/bare/dir")?
+        assert splice_fork(b.slot, "$root/work", "$root/bare", false)?.deleted == 0
+        assert (try splice_fork(b.slot, "$root/work", "$root/bare", true)) is .Err(.Conflict { .. })
+    }
+}

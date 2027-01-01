@@ -3,12 +3,17 @@ namespace bcow
 // No system hands out a pid this high.
 priv const DEAD_PID: u64 = 2147483646
 
+priv fn own_pid() -> u64 needs { std.sys.Fs } {
+    let (pid, _) = std.sys.Fs.temp_seed("bcow-lease")
+    pid.to_u64()
+}
+
 priv fn plant_lease(path: str, pid: u64, epoch_ms: u64) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
     std.sys.Fs.make_dir_all("$path/sub")?
     std.sys.write_text("$path/sub/data", "x")?
     let dir = directory(path)?
     defer std.os.DirFd.close_quiet(move dir)
-    write_marker(dir, lease_marker(pid, epoch_ms))?
+    write_marker(dir, lease_marker(pid, epoch_ms), "7")?
 }
 
 test "lease markers parse in one spelling only" {
@@ -137,5 +142,88 @@ test "concurrent reapers remove each checkout once" {
         for pass in passes { dead = dead + pass?.dead }
         assert dead == 12
         assert names_in(root)?.is_empty()
+    }
+}
+
+test "an old lease never touches a later checkout at the same path" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-stale")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = tmp.join("src")?
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.write_text("$src/value", "v")?
+        let spec = PoolSpec { pool_root: tmp.join("pool")?, cache_key: "k", max_entries: 2, ttl_ms: 60000 }
+        let work = tmp.join("work")?
+        let first = acquire_leased_checkout(spec, "fp", work, src, 1000)?
+        let stale = first.lease.clone()
+        CheckoutLease.release(move first.lease)?
+        // Same path, same process, same timestamp, and so the same marker name.
+        let second = acquire_leased_checkout(spec, "fp", work, src, 1000)?
+        assert second.lease.marker == stale.marker && second.lease.lease_id != stale.lease_id
+        std.sys.write_text("$work/precious", "keep")?
+        // Inode numbers can come back. The id alone must settle it.
+        let reused = CheckoutLease { checkout_dev: second.lease.checkout_dev, checkout_ino: second.lease.checkout_ino,
+            checkout_ino_hi: second.lease.checkout_ino_hi, ..stale.clone() }
+        for old in [stale, reused] {
+            let probe = old.clone()
+            assert (try CheckoutLease.renew(mut probe, 1000)) is .Err(CowError.NotFound)
+            assert (try CheckoutLease.renew(mut probe, 2000)) is .Err(CowError.NotFound)
+            assert (try CheckoutLease.detach(old.clone())) is .Err(CowError.NotFound)
+            assert (try CheckoutLease.release(old.clone())) is .Err(CowError.NotFound)
+        }
+        // The id without the directory is not enough either.
+        let moved = CheckoutLease { checkout_ino: second.lease.checkout_ino + 1, ..second.lease.clone() }
+        assert (try CheckoutLease.release(move moved)) is .Err(CowError.NotFound)
+        let other = CheckoutLease { checkout_dev: second.lease.checkout_dev + 1, ..second.lease.clone() }
+        assert (try CheckoutLease.release(move other)) is .Err(CowError.NotFound)
+        assert std.sys.Fs.read_text("$work/precious")? == "keep" && std.sys.Fs.read_text("$work/value")? == "v"
+        // A lease survives its JSON form and renewal.
+        let kept = std.json.decode<CheckoutLease>(std.json.encode(second.lease))?
+        assert kept == second.lease
+        CheckoutLease.renew(mut kept, 3000)?
+        CheckoutLease.release(move kept)?
+        assert !std.sys.Fs.exists(work)?
+    }
+}
+
+test "renewal to the same timestamp still needs the checkout and its marker" {
+    provide { std.sys.Host, std.os.Libc, CowSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-same")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let work = tmp.join("work")?
+        std.sys.Fs.make_dir_all(work)?
+        let lease = lease_checkout(work, 1000)?
+        let before = lease.clone()
+        CheckoutLease.renew(mut lease, 1000)?
+        assert lease == before && names_in(work)? == [lease.marker.clone()]
+        let bare = lease.clone()
+        std.sys.Fs.remove("$work/${lease.marker}")?
+        assert (try CheckoutLease.renew(mut bare, 1000)) is .Err(CowError.NotFound)
+        std.sys.Fs.remove_tree(work)?
+        assert (try CheckoutLease.renew(mut lease, 1000)) is .Err(CowError.NotFound)
+        // A new directory at the old path is not the leased one.
+        std.sys.Fs.make_dir_all(work)?
+        assert (try CheckoutLease.renew(mut lease, 1000)) is .Err(CowError.NotFound)
+        assert lease == before && names_in(work)?.is_empty()
+    }
+}
+
+test "the reaper leaves files and links with staging names alone" {
+    provide { std.sys.Host, std.os.Libc, CowSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-names")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$root/real")?
+        std.sys.write_text("$root/real/data", "x")?
+        for prefix in [ACQ_STAGE_PREFIX, DROP_PREFIX] {
+            std.sys.write_text("$root/$prefix$DEAD_PID-1", "mine")?
+            std.sys.Fs.symlink("real", "$root/$prefix$DEAD_PID-2")?
+            std.sys.Fs.make_dir_all("$root/$prefix$DEAD_PID-3/x")?
+        }
+        assert reap_dead_leases(root, 10000, 0)? == ReapStats { leftovers: 2 }
+        assert names_in(root)? == [".bcow-acq-$DEAD_PID-1", ".bcow-acq-$DEAD_PID-2",
+            ".bcow-trash-$DEAD_PID-1", ".bcow-trash-$DEAD_PID-2", "real"]
+        assert std.sys.Fs.read_text("$root/.bcow-acq-$DEAD_PID-1")? == "mine"
+        assert names_in("$root/real")? == ["data"]
     }
 }

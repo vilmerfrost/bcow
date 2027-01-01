@@ -298,3 +298,16 @@ test "the typed clone method agrees with the text and explains a byte copy" {
         }
     }
 }
+
+test "a receipt from before the typed method still decodes" {
+    for label in ["clonefile", "ficlone", "copy"] {
+        let head = r#"{"dest_path":"out","hit_pool":true,"cow_method":""#
+        let tail = r#"","slot_id":"slot-1","isolated":true,"files_cloned":3}"#
+        let got = std.json.decode<AcquireReceipt>("$head$label$tail")?
+        assert got.dest_path == "out" && got.hit_pool && got.slot_id == "slot-1" && got.isolated && got.files_cloned == 3
+        assert got.cow_method == label && got.method.label() == label && got.fallback_errno.is_none()
+        assert std.json.decode<AcquireReceipt>(std.json.encode(got))? == got
+    }
+    // The other fields stay required.
+    assert (try std.json.decode<AcquireReceipt>(r#"{"dest_path":"out","hit_pool":true}"#)).is_err()
+}

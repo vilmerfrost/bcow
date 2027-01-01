@@ -69,8 +69,9 @@ priv fn blocks_path(code: i32) -> bool {
     code == std.os.ENOENT || code == std.os.ENOTDIR || code == std.os.ELOOP
 }
 
-// What stands at a target path, or none if it or a directory above it is missing or no directory.
-priv fn stat_below(root: std.os.DirFd, rel: str) -> Option<std.sys.Stat> needs { std.os.Libc } fails { std.os.Errno } {
+// What stands at a target path, or none if it or a directory above it is missing.
+// A link above it fails with ELOOP, and any other entry that is no directory with ENOTDIR.
+priv fn stat_strict(root: std.os.DirFd, rel: str) -> Option<std.sys.Stat> needs { std.os.Libc } fails { std.os.Errno } {
     if rel == "." { return .Some(metadata(root, ".")?) }
     let found = try {
         let dir = open_below(root, parent_of(rel))?
@@ -80,10 +81,39 @@ priv fn stat_below(root: std.os.DirFd, rel: str) -> Option<std.sys.Stat> needs {
     match found {
         .Ok(st) => .Some(st),
         .Err(e) => {
+            if e.code != std.os.ENOENT { fail e }
+            .None
+        },
+    }
+}
+
+// The same for a check that treats a blocked path like a missing one.
+priv fn stat_below(root: std.os.DirFd, rel: str) -> Option<std.sys.Stat> needs { std.os.Libc } fails { std.os.Errno } {
+    match try stat_strict(root, rel) {
+        .Ok(found) => found,
+        .Err(e) => {
             if !blocks_path(e.code) { fail e }
             .None
         },
     }
+}
+
+// True if the entry found at `path` is one that the fork deletes under another spelling.
+// A filesystem that ignores case finds `item` at `Item`. The listing shows the real name,
+// so a second hard link that is really called `Item` still counts as an occupant.
+priv fn is_respelled(target: std.os.DirFd, path: str, found: std.sys.Stat, gone: Set<str>) -> bool
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let above = parent_of(path)
+    let leaf = leaf_of(path)
+    let dir = open_below(target, above)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let respelled = false
+    for name in list_dir_names(dir)? {
+        if name == leaf { return false }
+        if gone.contains(child_path(above, name)) && metadata(dir, name)?.file_id() == found.file_id() { respelled = true }
+    }
+    respelled
 }
 
 // True while the target still holds exactly what the slot held at `rel`.
@@ -137,7 +167,12 @@ priv fn find_conflicts(base: std.os.DirFd, target: std.os.DirFd, delta: ForkDelt
         // The deletion check covers a path that changed kind, and a new parent covers its children.
         if gone.contains(entry.path) || made.contains(above) { continue }
         let parent_ready = above.is_empty() || ((stat_below(target, above)?) is .Some(st) && st.kind == .Dir)
-        if !parent_ready || stat_below(target, entry.path)?.is_some() { out.push(entry.path.clone()) }
+        // Deletions run first and move the old spelling into the stage, which frees the new one.
+        let free = match stat_below(target, entry.path)? {
+            .None => true,
+            .Some(found) => is_respelled(target, entry.path, found, gone)?,
+        }
+        if !parent_ready || !free { out.push(entry.path.clone()) }
     }
     out.sort()
     out
@@ -172,7 +207,15 @@ priv fn remove_step(target: std.os.DirFd, stage: std.os.DirFd, entry: ForkEntry,
     seen: Map<str, std.sys.Stat>, mut run: SpliceRun)
     needs { std.os.Libc } fails { std.os.Errno, Diverged }
 {
-    let .Some(now) = stat_below(target, entry.path)? else {
+    let found = match try stat_strict(target, entry.path) {
+        .Ok(found) => found,
+        .Err(e) => {
+            // The entry may still exist behind this path, so it does not count as gone.
+            if e.code == std.os.ENOTDIR { fail Diverged { path: entry.path.clone() } }
+            fail e
+        },
+    }
+    let .Some(now) = found else {
         // Already gone. Only a checked splice minds.
         if run.check { fail Diverged { path: entry.path.clone() } }
         return
@@ -428,6 +471,7 @@ priv fn splice_into(base: std.os.DirFd, work: std.os.DirFd, target: std.os.DirFd
 /// delta must still match the base slot in the target, or the splice fails with
 /// `Conflict`, names the paths and changes nothing. Without it, the fork wins over
 /// changed files, but links in parent paths and file-for-directory swaps still fail.
+/// A rename that changes only the case of a name works on filesystems that ignore case.
 ///
 /// Each file changes in one atomic rename. The whole splice is not one atomic step for
 /// readers, but any failure undoes the steps already made. The caller must keep the fork

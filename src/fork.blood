@@ -186,7 +186,8 @@ pub fn fork(base_slot: PoolSlot, dest: str) -> AcquireReceipt
     let empty = check_dest_available(parent, parts.leaf)?
     defer close_pin(move empty)
     let manifest: Option<ForkManifest> = .None
-    let made = acquire_from_slot(slot.spec, slot.info, dest, parent, parts, empty, "", base_slot.created_ms) { stage =>
+    let unleased = no_lease()
+    let made = acquire_from_slot(slot.spec, slot.info, dest, parent, parts, empty, mut unleased, base_slot.created_ms) { stage =>
         match try scan_fork(parent, stage, base_slot.slot_id) {
             .Ok(found) => {
                 manifest = .Some(move found)
@@ -200,7 +201,11 @@ pub fn fork(base_slot: PoolSlot, dest: str) -> AcquireReceipt
     try { write_fork_manifest(parent, parts.leaf, found)? }
     catch {
         std.os.Errno { code } => {
-            best_effort(try trash_entry(parent, parts.leaf))
+            if (try metadata(parent, parts.leaf)) is .Ok(here) && here.inode == found.root_inode &&
+                here.inode_hi == found.root_inode_hi
+            {
+                best_effort(try trash_entry(parent, parts.leaf, here.file_id()))
+            }
             fail classify(code)
         },
     }
@@ -324,7 +329,9 @@ priv fn diff_dirs(base: std.os.DirFd, work: std.os.DirFd, prefix: str,
     let old = checked_names(base, mut delta.unsupported)?
     let now = Vec.new<str>()
     for name in checked_names(work, mut delta.unsupported)? {
-        if !is_lease_marker(child_path(prefix, name)) { now.push(name.clone()) }
+        // Only a regular file in the root can be a lease marker. A directory of that name is user data.
+        if prefix.is_empty() && is_lease_marker(name) && metadata(work, name)?.kind == .File { continue }
+        now.push(name.clone())
     }
     let i = 0u64
     let j = 0u64
@@ -346,7 +353,7 @@ priv fn diff_dirs(base: std.os.DirFd, work: std.os.DirFd, prefix: str,
 /// Compare a fork with its base slot. Files that the fork manifest proves untouched
 /// cost one `fstatat`. Every other file of equal size is compared byte by byte, so a
 /// write that restores the old size and times is still found. Permission bits count
-/// as changes. Times, ownership and lease markers do not.
+/// as changes. Times, ownership and the lease marker files in the fork's root do not.
 pub fn diff_fork(base_slot: PoolSlot, fork_dir: str) -> ForkDelta needs { std.os.Libc } fails { CowError } {
     let _ = resolve_slot(base_slot)?
     let delta = ForkDelta { slot_id: base_slot.slot_id.clone(), added: [], modified: [], deleted: [], unsupported: 0 }
@@ -384,6 +391,6 @@ pub fn discard_fork(fork_dir: str) needs { std.os.Libc, CowSys, std.sys.Fs } fai
         if st.kind != .Dir || read_fork_manifest(parent, parts.leaf, st).is_none() {
             fail std.os.Errno { code: std.os.EINVAL }
         }
-        if !trash_entry(parent, parts.leaf)? { fail std.os.Errno { code: std.os.ENOENT } }
+        if !trash_entry(parent, parts.leaf, st.file_id())? { fail std.os.Errno { code: std.os.ENOENT } }
     } catch { std.os.Errno { code } => fail classify(code) }
 }

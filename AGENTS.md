@@ -32,6 +32,12 @@ failures in their own type, as `ForkError` does.
 Publish checkouts only through `publish_staged_dir`. It gives each destination one
 winner and may replace only the empty directory pinned by `check_dest_available`.
 Treat a fork file as untouched only on a full manifest row. Compare bytes otherwise.
+Before any lease operation, `require_lease` must match device, inode and `lease_id`.
+Remove directories only through `trash_entry` with the identity that you checked.
+A name alone never makes an entry ours: check its kind too. Lease markers are regular
+files in the root, and staging and trash entries are directories.
+In a splice, a blocked parent path is an error, not a missing entry. Ask the directory
+listing for the real spelling before you call an occupied name a conflict.
 Keep the open-file type check for `DT_REG` and fold parallel results in
 sorted name order. Keep `caps: [.Fs, .Scheduler]` strict in `package.blood`:
 pool helpers in `src/pool.blood` accept caller-supplied `now_ms: u64`

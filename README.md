@@ -249,7 +249,8 @@ timestamps and keep package `caps: [.Fs, .Scheduler]` unchanged (no `.Clock`,
   sub-second part of its modification time, so nobody takes it for a free empty
   directory until its owner changes it.
 - `AcquireReceipt.method` is the typed `CowMethod { Clonefile, Ficlone, ByteCopy }`.
-  `cow_method` stays as its text form (`clonefile`, `ficlone`, `copy`).
+  `cow_method` stays as its text form (`clonefile`, `ficlone`, `copy`). Older receipt
+  JSON without `method` still decodes, and `method` then follows `cow_method`.
   `fallback_errno` is the errno that forced the first byte copy, for example
   `EXDEV` across volumes or `EOPNOTSUPP` on a filesystem without reflinks.
 - `clone_cache_isolated(src_cache_dir, dest_cache_dir)` stages a clone of a
@@ -283,14 +284,20 @@ let swept = bcow.reap_dead_leases("work", now_ms, 3600000)?
   that exists already, such as a fork. A second lease fails with `AlreadyExists`.
 - `release` renames the checkout to a private trash name, which takes it away in
   one step, and then removes it. `detach` keeps the checkout and ends the lease.
-  `renew` moves the timestamp. All three fail with `NotFound` if the lease is gone.
+  `renew` moves the timestamp. All three fail with `NotFound` if the lease is gone,
+  and so does a `renew` to the same timestamp.
+- A lease fits one directory only. `CheckoutLease` records the device and inode of the
+  checkout and a random `lease_id` that is also inside the marker. An old lease cannot
+  renew, detach or remove a later checkout at the same path, even if process id and
+  timestamp are the same.
 - `reap_dead_leases(dir, now_ms, max_age_ms)` looks at the directories directly
   below `dir`. It removes a leased checkout if its process is gone or its lease is
   older than `max_age_ms`, even if that process still runs. Renew long jobs, or pass
   `std.u64.MAX` to ignore age. It also removes `.bcow-acq-*` and `.bcow-trash-*`
-  directories of dead processes. Directories without a valid lease stay.
-- The marker holds the inode of its directory. A copy of a leased checkout is
-  therefore not leased, and pool slots and cache clones leave markers out.
+  directories of dead processes. Files and links with such names stay, and so do
+  directories without a valid lease.
+- The marker holds the inode of its directory and the `lease_id`. A copy of a leased
+  checkout is therefore not leased, and pool slots and cache clones leave markers out.
 - Process ids mean something only inside one PID namespace. Do not run the reaper
   on a directory that containers with separate namespaces share.
 
@@ -319,11 +326,19 @@ bcow.discard_fork("attempt")?
   untouched by inode, size, modification time and change time. Every other file of
   equal size is compared byte by byte, so an edit that restores the old size and time is
   found too. Permission bits count as changes. Times, ownership and lease markers do not.
+  Only a regular file in the root of the fork counts as a lease marker. Directories and
+  nested entries with such a name are ordinary content.
 - `splice_fork(.., check_conflicts: true)` first compares every path in the delta with
   the slot. If the target differs anywhere, it fails with `ForkError.Conflict { paths }`
   and changes nothing. Changes to paths that the fork did not touch never conflict.
   With `false`, the fork wins over changed files. Entries that the slot never had are
-  kept (`dirs_retained`), and links in parent paths still fail with `Conflict`.
+  kept (`dirs_retained`). A link in a parent path still fails: with `Conflict` for an
+  added or changed entry, and with `Cow { error: Symlink }` for a deleted one. A file in
+  place of a parent directory fails with `Conflict`. An entry that is already gone is fine.
+- A rename that changes only the case of a name (`item` to `Item`) is no conflict on a
+  filesystem that ignores case, such as the default APFS. The old entry moves into the
+  private stage before the new name appears. A target that already uses the new spelling
+  still conflicts.
 - Each file changes in one atomic rename, and any failure undoes the earlier steps.
   The splice as a whole is not one atomic step for a reader, and it does not sync to
   stable storage. Keep the fork quiet during a splice, and do not write to the same

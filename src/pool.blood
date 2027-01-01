@@ -45,8 +45,14 @@ pub fn CowMethod.label(method: CowMethod) -> str {
     }
 }
 
+priv fn method_from_label(label: str) -> CowMethod {
+    if label == "clonefile" { return .Clonefile }
+    if label == "ficlone" { .Ficlone } else { .ByteCopy }
+}
+
 /// Result of acquiring a checkout from a pool, forking a slot or cloning a cache tree.
-@derive(Eq, Show, std.Json)
+/// Older JSON has no `method`. Decoding then takes it from `cow_method`.
+@derive(Eq, Show)
 pub struct AcquireReceipt {
     pub dest_path: str,
     pub hit_pool: bool,
@@ -55,9 +61,44 @@ pub struct AcquireReceipt {
     pub isolated: bool,
     pub files_cloned: u64,
     /// Typed form of `cow_method`.
-    pub method: CowMethod,
+    pub method: CowMethod = .ByteCopy,
     /// The errno that forced the first byte copy. `.None` when no file was copied by bytes.
     pub fallback_errno: Option<i32> = .None,
+}
+
+// The JSON shape of AcquireReceipt. It can tell a missing `method` from a byte copy.
+@derive(std.Json)
+priv struct ReceiptWire {
+    dest_path: str,
+    hit_pool: bool,
+    cow_method: str,
+    slot_id: str,
+    isolated: bool,
+    files_cloned: u64,
+    method: Option<CowMethod> = .None,
+    fallback_errno: Option<i32> = .None,
+}
+
+priv fn receipt_of(move wire: ReceiptWire) -> AcquireReceipt {
+    let method = wire.method ?? method_from_label(wire.cow_method)
+    let ReceiptWire { dest_path, hit_pool, cow_method, slot_id, isolated, files_cloned, fallback_errno, .. } = move wire
+    AcquireReceipt { dest_path, hit_pool, cow_method, slot_id, isolated, files_cloned, method, fallback_errno }
+}
+
+impl std.Json for AcquireReceipt {
+    fn to_json(x: AcquireReceipt, mut out: [u8], mut at: u64) {
+        let wire = ReceiptWire { dest_path: x.dest_path.clone(), hit_pool: x.hit_pool, cow_method: x.cow_method.clone(),
+            slot_id: x.slot_id.clone(), isolated: x.isolated, files_cloned: x.files_cloned, method: .Some(x.method),
+            fallback_errno: x.fallback_errno }
+        std.Json.to_json(wire, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> AcquireReceipt fails { std.json.Bad } {
+        receipt_of(ReceiptWire.from_json(bytes, mut at)?)
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> AcquireReceipt fails { std.json.Bad } {
+        receipt_of(ReceiptWire.from_json_at(bytes, mut at, depth)?)
+    }
+    fn absent() -> AcquireReceipt fails { std.json.Bad } { receipt_of(ReceiptWire.absent()?) }
 }
 
 /// Pool slot counts returned by `inspect_pool` and `prune_pool`.
@@ -597,7 +638,7 @@ priv fn cleanup_staged_dir(parent: std.os.DirFd, name: str) needs { std.os.Libc 
 }
 
 priv fn acquire_from_slot(spec: PoolSpec, slot: ValidSlot, dest_dir: str,
-    dest_parent: std.os.DirFd, dest_parts: Path, empty: Option<std.os.DirFd>, marker: str,
+    dest_parent: std.os.DirFd, dest_parts: Path, empty: Option<std.os.DirFd>, mut lease: CheckoutLease,
     now_ms: u64, before_publish: str -> Option<CowError>) -> Option<AcquireReceipt>
     needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
 {
@@ -628,7 +669,7 @@ priv fn acquire_from_slot(spec: PoolSpec, slot: ValidSlot, dest_dir: str,
         .Native => CowMethod.Clonefile,
         .Walked(stats) => cow_method_for_walk(stats, probe_dir),
     }
-    mark_stage(dest_parent, stage_name, marker)?
+    mark_stage(dest_parent, stage_name, mut lease)?
     if before_publish(stage_name) is .Some(refusal) { fail refusal }
     publish_staged_dir(dest_parent, stage_name, dest_parts.leaf, empty)?
     .Some(AcquireReceipt {
@@ -647,7 +688,7 @@ priv fn acquire_from_slot(spec: PoolSpec, slot: ValidSlot, dest_dir: str,
 }
 
 priv fn clone_tree_staged_into_dest(src_dir: str, dest_dir: str,
-    dest_parent: std.os.DirFd, dest_parts: Path, empty: Option<std.os.DirFd>, marker: str) -> AcquireReceipt
+    dest_parent: std.os.DirFd, dest_parts: Path, empty: Option<std.os.DirFd>, mut lease: CheckoutLease) -> AcquireReceipt
     needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
 {
     let (pid, nonce) = std.sys.Fs.temp_seed("bcow-acq")
@@ -658,7 +699,7 @@ priv fn clone_tree_staged_into_dest(src_dir: str, dest_dir: str,
     let (isolated, actual_files) = verify_tree_isolated_and_count(src_dir, stage_path)
     let probe_dir = if dest_parts.parent.is_empty() { "." } else { dest_parts.parent }
     let method = cow_method_for_walk(stats, probe_dir)
-    mark_stage(dest_parent, stage_name, marker)?
+    mark_stage(dest_parent, stage_name, mut lease)?
     publish_staged_dir(dest_parent, stage_name, dest_parts.leaf, empty)?
     AcquireReceipt {
         dest_path: dest_dir.clone(),
@@ -771,12 +812,13 @@ pub fn acquire_checkout(spec: PoolSpec, fingerprint: str, dest_dir: str,
     fallback_source_dir: str, now_ms: u64) -> AcquireReceipt
     needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
 {
-    acquire_marked(spec, fingerprint, dest_dir, fallback_source_dir, now_ms, "")?
+    let unleased = no_lease()
+    acquire_marked(spec, fingerprint, dest_dir, fallback_source_dir, now_ms, mut unleased)?
 }
 
-// A nonempty `marker` names the lease file that appears together with the checkout.
+// A `lease` with a marker name appears together with the checkout and learns its identity.
 priv fn acquire_marked(spec: PoolSpec, fingerprint: str, dest_dir: str,
-    fallback_source_dir: str, now_ms: u64, marker: str) -> AcquireReceipt
+    fallback_source_dir: str, now_ms: u64, mut lease: CheckoutLease) -> AcquireReceipt
     needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
 {
     validate_spec(spec)?
@@ -810,11 +852,11 @@ priv fn acquire_marked(spec: PoolSpec, fingerprint: str, dest_dir: str,
         }
     }
     if chosen is .Some(slot) {
-        let made = acquire_from_slot(spec, slot, dest_dir, dest_parent, dest_parts, empty, marker, now_ms) { _ => .None }?
+        let made = acquire_from_slot(spec, slot, dest_dir, dest_parent, dest_parts, empty, mut lease, now_ms) { _ => .None }?
         if made is .Some(receipt) { return receipt }
     }
     validate_dir_path(fallback_source_dir)?
-    clone_tree_staged_into_dest(fallback_source_dir, dest_dir, dest_parent, dest_parts, empty, marker)?
+    clone_tree_staged_into_dest(fallback_source_dir, dest_dir, dest_parent, dest_parts, empty, mut lease)?
 }
 
 /// Clone a build cache or compatible environment tree with verified write isolation
@@ -831,7 +873,8 @@ pub fn clone_cache_isolated(src_cache_dir: str, dest_cache_dir: str) -> AcquireR
     defer std.os.DirFd.close_quiet(move dest_parent)
     let empty = check_dest_available(dest_parent, dest_parts.leaf)?
     defer close_pin(move empty)
-    clone_tree_staged_into_dest(src_cache_dir, dest_cache_dir, dest_parent, dest_parts, empty, "")?
+    let unleased = no_lease()
+    clone_tree_staged_into_dest(src_cache_dir, dest_cache_dir, dest_parent, dest_parts, empty, mut unleased)?
 }
 
 /// Inspect pool slot counts without mutating the filesystem.
