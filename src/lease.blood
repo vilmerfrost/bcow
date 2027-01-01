@@ -34,6 +34,7 @@ pub struct LeasedCheckout {
 @derive(Copy, Eq, Show, std.Json)
 pub struct ReapStats {
     /// Leased checkouts that stay, because their process lives and their age is within the limit.
+    /// A dead or expired checkout whose lock someone else holds is not among them.
     pub live: u64 = 0,
     /// Checkouts removed because their process is gone.
     pub dead: u64 = 0,
@@ -47,7 +48,14 @@ pub struct ReapStats {
 priv struct LeaseClaim { pid: u64, epoch_ms: u64 }
 
 @derive(Copy, Eq, Show)
-priv enum LeaseState { Unleased, Live, Dead, Expired }
+priv enum LeaseState {
+    Unleased,
+    Live,
+    Dead,
+    Expired,
+    /// Dead or expired at first sight, but the lock was not ours to take. Nobody knows more.
+    Contested,
+}
 
 priv fn lease_marker(pid: u64, epoch_ms: u64) -> str { "$LEASE_PREFIX$pid.$epoch_ms" }
 
@@ -224,20 +232,45 @@ priv fn remove_locked_entry(parent: std.os.DirFd, name: str) needs { std.os.Libc
 priv fn trash_entry(parent: std.os.DirFd, leaf: str, expected: Option<std.sys.FileId>) -> bool
     needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno }
 {
+    still_names(parent, leaf, expected)? && take_entry(parent, leaf, expected)?
+}
+
+priv fn still_names(parent: std.os.DirFd, leaf: str, expected: Option<std.sys.FileId>) -> bool
+    needs { std.os.Libc } fails { std.os.Errno }
+{
     match try metadata(parent, leaf) {
-        .Ok(here) => { if expected.is_none() || here.file_id() != expected { return false } },
+        .Ok(here) => expected.is_some() && here.file_id() == expected,
         .Err(e) => {
             if e.code == std.os.ENOENT { return false }
             fail e
         },
     }
-    take_entry(parent, leaf, expected)?
 }
 
-// A rename goes by name, so another process can swap the entry after trash_entry checked
+// Remove the unfinished directory `made` of a failed clone, if `leaf` still names it.
+// A fork manifest beside it is not from this clone, so it stays.
+priv fn drop_partial(parent: std.os.DirFd, leaf: str, made: Option<std.sys.FileId>)
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno }
+{
+    if !still_names(parent, leaf, made)? { return }
+    let .Some(trash) = move_to_trash(parent, leaf, made)? else { return }
+    remove_locked_entry(parent, trash)?
+}
+
+priv fn take_entry(parent: std.os.DirFd, leaf: str, expected: Option<std.sys.FileId>) -> bool
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno }
+{
+    let .Some(trash) = move_to_trash(parent, leaf, expected)? else { return false }
+    best_effort(try parent.unlink_at(fork_manifest_name(leaf), 0))
+    remove_locked_entry(parent, trash)?
+    true
+}
+
+// A rename goes by name, so another process can swap the entry after still_names checked
 // it. Check again where nobody else looks, and only then move the entry to a trash name.
 // A stranger goes back to `leaf`. It is never removed, and a crash cannot make it trash.
-priv fn take_entry(parent: std.os.DirFd, leaf: str, expected: Option<std.sys.FileId>) -> bool
+// Returns the trash name, or none if `leaf` did not name the expected entry.
+priv fn move_to_trash(parent: std.os.DirFd, leaf: str, expected: Option<std.sys.FileId>) -> Option<str>
     needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno }
 {
     let (pid, nonce) = std.sys.Fs.temp_seed("bcow-trash")
@@ -250,16 +283,13 @@ priv fn take_entry(parent: std.os.DirFd, leaf: str, expected: Option<std.sys.Fil
         same
     }
     match ours {
-        .Ok(same) => { if !same { return false } },
+        .Ok(same) => if same { .Some(move trash) } else { .None },
         .Err(e) => {
             // Someone else moved or reaped it first.
-            if e.code == std.os.ENOENT { return false }
+            if e.code == std.os.ENOENT { return .None }
             fail e
         },
     }
-    best_effort(try parent.unlink_at(fork_manifest_name(leaf), 0))
-    remove_locked_entry(parent, trash)?
-    true
 }
 
 // Never replaces an entry. If `leaf` is taken again, this fails with EEXIST and `held` stays.
@@ -381,8 +411,9 @@ pub fn CheckoutLease.release(move lease: CheckoutLease)
 /// lease is older than `max_age_ms`, plus staging and trash directories of dead
 /// processes. Files, links and directories without a valid lease are never touched, and
 /// neither are `.bcow-held-*` directories, even with a dead or expired lease. They do not
-/// count in the stats. Pass `std.u64.MAX` to ignore age. Every user of `dir` must share
-/// one PID namespace.
+/// count in the stats, and neither does a dead or expired checkout that someone else has
+/// locked. That one stays for a later pass. Pass `std.u64.MAX` to ignore age. Every user
+/// of `dir` must share one PID namespace.
 pub fn reap_dead_leases(dir: str, now_ms: u64, max_age_ms: u64) -> ReapStats
     needs { std.os.Libc, CowSys, std.sys.Fs } fails { CowError }
 {
@@ -403,7 +434,7 @@ pub fn reap_dead_leases(dir: str, now_ms: u64, max_age_ms: u64) -> ReapStats
                 continue
             }
             match reap_one(parent, name, now_ms, max_age_ms)? {
-                .Unleased => {},
+                .Unleased | .Contested => {},
                 .Live => { stats.live = stats.live + 1 },
                 .Dead => { stats.dead = stats.dead + 1 },
                 .Expired => { stats.expired = stats.expired + 1 },
@@ -422,7 +453,7 @@ priv fn reap_one(parent: std.os.DirFd, name: str, now_ms: u64, max_age_ms: u64) 
     let first = lease_state(root, now_ms, max_age_ms)?
     if first is .Unleased | .Live { return first }
     // renew and release take the same lock. Judge again while we hold it.
-    if (try lock_dir(root)).is_err() { return .Live }
+    if (try lock_dir(root)).is_err() { return .Contested }
     let state = lease_state(root, now_ms, max_age_ms)?
     if state is .Unleased | .Live { return state }
     if trash_entry(parent, name, metadata(root, ".")?.file_id())? { state } else { .Unleased }

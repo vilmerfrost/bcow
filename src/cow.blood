@@ -370,8 +370,19 @@ priv fn with_roots<T>(src_dir: str, dst_dir: str,
     } catch { std.os.Errno { code } => fail classify(code) }
 }
 
+// Open the directory that mkdir just made. mkdir returns no descriptor, so an entry that
+// was swapped in right after it can answer here. Ours is empty. Anything else stays.
+priv fn open_created(parent: std.os.DirFd, name: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = parent.open_dir_at_nofollow(name)?
+    errdefer std.os.DirFd.close_quiet(move dir)
+    if !is_dir_empty(dir)? { fail std.os.Errno { code: std.os.EEXIST } }
+    move dir
+}
+
 // A walk that fails after creating its root removes everything it made. An
-// EEXIST from that first mkdir names someone else's entry, which stays.
+// EEXIST from that first mkdir names someone else's entry, which stays. So does
+// a directory that took the name during the walk: cleanup goes by identity, and the
+// open `dst` keeps that inode number from being reused until cleanup is done.
 priv fn walk_tree(src: std.os.DirFd, parent: std.os.DirFd, name: str, plan: WalkPlan,
     keep: (str, bool) -> bool) -> CloneResult
     needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { std.os.Errno }
@@ -379,15 +390,17 @@ priv fn walk_tree(src: std.os.DirFd, parent: std.os.DirFd, name: str, plan: Walk
     let result = CloneResult { files_cloned_cow: 0, files_copied_fallback: 0, dirs_created: 0,
         bytes_logical: 0, skipped: 0 }
     parent.mkdir_at_bytes(name, 448u32)?
-    errdefer { let _ = try remove_entry_at(parent, name) }
-    let dst = parent.open_dir_at_nofollow(name)?
+    let dst = open_created(parent, name)?
     defer std.os.DirFd.close_quiet(move dst)
+    let made = metadata(dst, ".")?.file_id()
+    errdefer best_effort(try drop_partial(parent, name, made))
     walk(src, dst, "", plan, mut result, keep)?
     result
 }
 
 /// Create a fresh tree. Counts include the new root and one skip per excluded subtree.
 /// A failed clone removes its partial destination, including read-only directories.
+/// It never removes another directory that took the name `dst_dir` in the meantime.
 pub fn clone_tree(src_dir: str, dst_dir: str, skip_names: Vec<str>, allow_fallback: bool) -> CloneResult
     needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
 {

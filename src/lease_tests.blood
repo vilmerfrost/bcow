@@ -145,6 +145,34 @@ test "concurrent reapers remove each checkout once" {
     }
 }
 
+test "a dead or expired checkout that someone else has locked is not counted as live" {
+    provide { std.sys.Host, std.os.Libc, CowSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-contested")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        plant_lease("$root/dead", DEAD_PID, 9000)?
+        plant_lease("$root/expired", own_pid(), 1000)?
+        plant_lease("$root/alive", own_pid(), 9000)?
+        {
+            // A lock belongs to the open directory, so this one keeps the reaper out.
+            let dead = directory("$root/dead")?
+            defer std.os.DirFd.close_quiet(move dead)
+            let expired = directory("$root/expired")?
+            defer std.os.DirFd.close_quiet(move expired)
+            lock_dir(dead)?
+            lock_dir(expired)?
+            let parent = directory(root)?
+            defer std.os.DirFd.close_quiet(move parent)
+            assert reap_one(parent, "dead", 10000, 5000)? == .Contested
+            assert reap_dead_leases(root, 10000, 5000)? == ReapStats { live: 1 }
+            assert names_in(root)? == ["alive", "dead", "expired"]
+        }
+        // The next pass gets the locks and removes both.
+        assert reap_dead_leases(root, 10000, 5000)? == ReapStats { live: 1, dead: 1, expired: 1 }
+        assert names_in(root)? == ["alive"]
+    }
+}
+
 test "a checkout that vanishes while the reaper holds it open carries no lease" {
     provide { std.sys.Host, std.os.Libc, CowSys } {
         let tmp = std.r#test.TempDir.with_prefix("bcow-vanished")?

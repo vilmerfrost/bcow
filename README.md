@@ -208,7 +208,11 @@ extended attributes and special mode bits.
 
 The destination tree must be outside the source. Existing destinations are
 never replaced. A tree clone that fails removes everything it created, including
-read-only directories. Only a crash can leave a partial destination.
+read-only directories. Cleanup checks the device and inode of the directory that the
+clone made. If another process moved that directory away and put a different one at the
+destination, the replacement stays, and so does the partial tree at its new place.
+Apart from that, only a crash can leave a partial destination. If the cleanup finds the
+replacement only after its own rename, the `.bcow-held-*` rule for leases below applies.
 Use a stable source when you need a consistent snapshot across files.
 
 ## Prewarmed CoW pool and isolated cache helpers
@@ -304,7 +308,9 @@ let swept = bcow.reap_dead_leases("work", now_ms, 3600000)?
   directories of dead processes. Files and links with such names stay, and so do
   directories without a valid lease. It skips `.bcow-held-*` and does not count them.
   Several reapers can run at once. A checkout that another one removes first is not
-  counted and is not an error.
+  counted and is not an error. A dead or expired checkout that someone else has locked,
+  such as another reaper or a `renew`, stays for a later pass and is not counted either.
+  `live` counts only leases whose process runs and whose age is within the limit.
 - The marker holds the inode of its directory and the `lease_id`. A copy of a leased
   checkout is therefore not leased, and pool slots and cache clones leave markers out.
 - Process ids mean something only inside one PID namespace. Do not run the reaper

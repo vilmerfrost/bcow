@@ -84,6 +84,60 @@ test "a clone that fails in the middle leaves nothing behind" {
     }
 }
 
+test "a failed clone never removes a directory that took its destination" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-partial-swap")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$root/src/z-last")?
+        std.sys.write_text("$root/src/top", "1")?
+        std.sys.write_text("$root/src/z-last/secret", "3")?
+        chmod_path("$root/src/z-last/secret", 0u32)?
+        std.sys.Fs.make_dir_all("$root/next/deep")?
+        std.sys.write_text("$root/next/deep/precious", "keep")?
+        // The swap happens after the root and its files exist, and before the walk fails.
+        let swapped = false
+        let outcome = try clone_tree_where("$root/src", "$root/out", true) { rel, _ =>
+            if rel == "z-last" {
+                swapped = (try std.sys.Fs.rename("$root/out", "$root/aside")).is_ok() &&
+                    (try std.sys.Fs.rename("$root/next", "$root/out")).is_ok()
+            }
+            true
+        }
+        assert swapped && outcome == .Err(CowError.Io { code: std.os.EACCES })
+        assert std.sys.Fs.read_text("$root/out/deep/precious")? == "keep"
+        assert names_in(root)? == ["aside", "out", "src"]
+
+        // Without a swap the partial tree goes. A fork manifest beside it is not ours.
+        let manifest = fork_manifest_name("two")
+        std.sys.write_text("$root/$manifest", "its manifest")?
+        assert (try clone_tree("$root/src", "$root/two", [], true)) == .Err(CowError.Io { code: std.os.EACCES })
+        assert names_in(root)? == [manifest, "aside", "out", "src"]
+    }
+}
+
+test "an entry swapped in right after mkdir is neither filled nor removed" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-created")?
+        defer std.r#test.TempDir.close(move tmp)?
+        std.sys.Fs.make_dir_all(tmp.join("fresh")?)?
+        std.sys.Fs.make_dir_all(tmp.join("taken/deep")?)?
+        let parent = directory(tmp.path())?
+        defer std.os.DirFd.close_quiet(move parent)
+        let fresh = open_created(parent, "fresh")?
+        defer std.os.DirFd.close_quiet(move fresh)
+        assert metadata(fresh, ".")?.file_id() == metadata(parent, "fresh")?.file_id()
+        match try open_created(parent, "taken") {
+            .Ok(wrong) => {
+                std.os.DirFd.close_quiet(move wrong)
+                assert false
+            },
+            .Err(e) => assert classify(e.code) == .AlreadyExists,
+        }
+        assert names_in("${tmp.path()}/taken")? == ["deep"]
+    }
+}
+
 test "a link anywhere in a path reports Symlink" {
     provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcow-alias")?

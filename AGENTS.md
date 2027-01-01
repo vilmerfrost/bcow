@@ -26,7 +26,8 @@ Use the native directory call only when `walker_keeps_all` says that the walker
 would keep every entry, so macOS and Linux give the same tree. Never scrub links
 after a native clone: `bsap` reads `DirClone.Native` as "all links are there".
 List a borrowed `DirFd` through `reopen`, because a second pass over one descriptor
-finds nothing. Remove the partial destination when a walk fails.
+finds nothing. Remove the partial destination when a walk fails, but only through
+`drop_partial` with the identity of the directory that the walk made.
 Do not add variants to `CowError`; downstream code matches it exhaustively. Put new
 failures in their own type, as `ForkError` does.
 Publish checkouts only through `publish_staged_dir`. It gives each destination one
@@ -37,6 +38,7 @@ Remove directories only through `trash_entry` with the identity that you checked
 checks the identity again under a `.bcow-held-*` name before the entry becomes trash,
 and puts a stranger back with the no-replace rename. `reap_dead_leases` must skip that
 name before it looks at leftovers or leases: a held stranger can carry a ripe lease.
+A lease whose lock cannot be taken is `.Contested`. Skip it, and never count it as live.
 A name alone never makes an entry ours: check its kind too. Lease markers are regular
 files in the root, and staging and trash entries are directories.
 In a splice, a blocked parent path is an error, not a missing entry. Ask the directory
