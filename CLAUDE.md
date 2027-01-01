@@ -18,5 +18,7 @@ atomically with BLAKE3-verified `.bcow-slot.meta` manifests, reject unsafe
 keys and non-empty destinations, and verify cross-checkout write isolation.
 Check that native `EEXIST` and strict `EXDEV` stop before the walker can
 create a destination. Leases live in `src/lease.blood`, forks and diffs in
-`src/fork.blood`, and splices in `src/splice.blood`. Keep `CowError` closed, one
-winner per destination, and equal link results on macOS and Linux (see AGENTS.md).
+`src/fork.blood`, and splices in `src/splice.blood`. A fork carries its random id in
+`.bcow-fork-id`, and `discard_fork` must check it before any removal. Keep
+`CowError` closed, one winner per destination, and equal link results on macOS
+and Linux (see AGENTS.md).

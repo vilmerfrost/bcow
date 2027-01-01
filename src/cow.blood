@@ -344,8 +344,7 @@ priv fn walk(src: std.os.DirFd, dst: std.os.DirFd, prefix: str, plan: WalkPlan,
         }
         let child = src.open_dir_at_nofollow(leaf)?
         defer std.os.DirFd.close_quiet(move child)
-        dst.mkdir_at_bytes(leaf, 448u32)?
-        let made = dst.open_dir_at_nofollow(leaf)?
+        let made = make_private_dir(dst, leaf)?
         defer std.os.DirFd.close_quiet(move made)
         walk(child, made, path, plan, mut result, keep)?
     }
@@ -372,11 +371,27 @@ priv fn with_roots<T>(src_dir: str, dst_dir: str,
 
 // Open the directory that mkdir just made. mkdir returns no descriptor, so an entry that
 // was swapped in right after it can answer here. Ours is empty. Anything else stays.
+// The umask can take permissions from the owner too. Without search permission, the open
+// works but nothing inside does, so the mode is set on the descriptor. Without read
+// permission, there is no descriptor. Then rmdir takes the directory away, if it is empty.
 priv fn open_created(parent: std.os.DirFd, name: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
-    let dir = parent.open_dir_at_nofollow(name)?
+    let dir = match try parent.open_dir_at_nofollow(name) {
+        .Ok(found) => move found,
+        .Err(e) => {
+            if e.code == std.os.EACCES { best_effort(try parent.unlink_at(name, std.os.AT_REMOVEDIR)) }
+            fail e
+        },
+    }
     errdefer std.os.DirFd.close_quiet(move dir)
-    if !is_dir_empty(dir)? { fail std.os.Errno { code: std.os.EEXIST } }
+    if !lists_nothing(dir)? { fail std.os.Errno { code: std.os.EEXIST } }
+    std.os.fchmod(dir.raw_fd(), 448u32)?
     move dir
+}
+
+// A new directory with full access for its owner, whatever the umask says.
+priv fn make_private_dir(parent: std.os.DirFd, name: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    parent.mkdir_at_bytes(name, 448u32)?
+    open_created(parent, name)?
 }
 
 // A walk that fails after creating its root removes everything it made. An
@@ -389,8 +404,7 @@ priv fn walk_tree(src: std.os.DirFd, parent: std.os.DirFd, name: str, plan: Walk
 {
     let result = CloneResult { files_cloned_cow: 0, files_copied_fallback: 0, dirs_created: 0,
         bytes_logical: 0, skipped: 0 }
-    parent.mkdir_at_bytes(name, 448u32)?
-    let dst = open_created(parent, name)?
+    let dst = make_private_dir(parent, name)?
     defer std.os.DirFd.close_quiet(move dst)
     let made = metadata(dst, ".")?.file_id()
     errdefer best_effort(try drop_partial(parent, name, made))

@@ -33,6 +33,11 @@ failures in their own type, as `ForkError` does.
 Publish checkouts only through `publish_staged_dir`. It gives each destination one
 winner and may replace only the empty directory pinned by `check_dest_available`.
 Treat a fork file as untouched only on a full manifest row. Compare bytes otherwise.
+A directory is a fork only if its root file `.bcow-fork-id` holds the `fork_id` of the
+manifest. Device and inode never prove it, because ext4 recycles inode numbers and nobody
+keeps a fork open. Remove forks only through `trash_fork`, which checks the id under the
+`.bcow-held-*` name. Hide that file only as a regular file in the root (`is_own_marker`).
+Create directories that bcow fills through `make_private_dir`, which survives any umask.
 Before any lease operation, `require_lease` must match device, inode and `lease_id`.
 Remove directories only through `trash_entry` with the identity that you checked. It
 checks the identity again under a `.bcow-held-*` name before the entry becomes trash,

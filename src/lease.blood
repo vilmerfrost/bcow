@@ -110,13 +110,20 @@ priv fn relock_dir(dir: std.os.DirFd, old: Option<u32>) needs { std.os.Libc } {
     if old is .Some(mode) { best_effort(try std.os.fchmod(dir.raw_fd(), mode)) }
 }
 
+// Create one small file of ours, also in a read-only directory. The name must be free.
+priv fn write_root_file(dir: std.os.DirFd, name: str, text: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let old = unlock_dir(dir)?
+    defer relock_dir(dir, old)
+    let fd = create(dir, name)?
+    errdefer { let _ = try dir.unlink_at(name, 0) }
+    defer std.os.close(move fd)?
+    std.os.write_all(fd, std.bytes.of_str(text))?
+}
+
 priv fn write_marker(dir: std.os.DirFd, marker: str, lease_id: str) needs { std.os.Libc } fails { std.os.Errno } {
     let old = unlock_dir(dir)?
     defer relock_dir(dir, old)
-    let fd = create(dir, marker)?
-    errdefer { let _ = try dir.unlink_at(marker, 0) }
-    defer std.os.close(move fd)?
-    std.os.write_all(fd, std.bytes.of_str("${marker_head(dir)?}$lease_id\n"))?
+    write_root_file(dir, marker, "${marker_head(dir)?}$lease_id\n")?
 }
 
 // Write the marker and tie the lease to this very directory.
@@ -253,24 +260,30 @@ priv fn drop_partial(parent: std.os.DirFd, leaf: str, made: Option<std.sys.FileI
     needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno }
 {
     if !still_names(parent, leaf, made)? { return }
-    let .Some(trash) = move_to_trash(parent, leaf, made)? else { return }
+    let .Some(trash) = move_to_trash(parent, leaf, made, .None)? else { return }
     remove_locked_entry(parent, trash)?
 }
 
 priv fn take_entry(parent: std.os.DirFd, leaf: str, expected: Option<std.sys.FileId>) -> bool
     needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno }
 {
-    let .Some(trash) = move_to_trash(parent, leaf, expected)? else { return false }
+    let .Some(trash) = move_to_trash(parent, leaf, expected, .None)? else { return false }
+    empty_trash(parent, leaf, trash)?
+    true
+}
+
+priv fn empty_trash(parent: std.os.DirFd, leaf: str, trash: str) needs { std.os.Libc, CowSys } fails { std.os.Errno } {
     best_effort(try parent.unlink_at(fork_manifest_name(leaf), 0))
     remove_locked_entry(parent, trash)?
-    true
 }
 
 // A rename goes by name, so another process can swap the entry after still_names checked
 // it. Check again where nobody else looks, and only then move the entry to a trash name.
 // A stranger goes back to `leaf`. It is never removed, and a crash cannot make it trash.
+// Nobody holds a fork open while it waits for discard_fork, so its inode number can already
+// belong to a stranger. With a `fork_id`, the entry must carry that id as well.
 // Returns the trash name, or none if `leaf` did not name the expected entry.
-priv fn move_to_trash(parent: std.os.DirFd, leaf: str, expected: Option<std.sys.FileId>) -> Option<str>
+priv fn move_to_trash(parent: std.os.DirFd, leaf: str, expected: Option<std.sys.FileId>, fork_id: Option<str>) -> Option<str>
     needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno }
 {
     let (pid, nonce) = std.sys.Fs.temp_seed("bcow-trash")
@@ -278,7 +291,8 @@ priv fn move_to_trash(parent: std.os.DirFd, leaf: str, expected: Option<std.sys.
     let trash = "$DROP_PREFIX$pid-$nonce"
     let ours = try {
         parent.rename_at_bytes(leaf, parent, held)?
-        let same = expected.is_some() && metadata(parent, held)?.file_id() == expected
+        let same = expected.is_some() && metadata(parent, held)?.file_id() == expected &&
+            (if fork_id is .Some(id) { carries_fork_id(parent, held, id) } else { true })
         if same { parent.rename_at_bytes(held, parent, trash)? } else { put_back(parent, held, leaf)? }
         same
     }

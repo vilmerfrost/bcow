@@ -213,6 +213,9 @@ clone made. If another process moved that directory away and put a different one
 destination, the replacement stays, and so does the partial tree at its new place.
 Apart from that, only a crash can leave a partial destination. If the cleanup finds the
 replacement only after its own rename, the `.bcow-held-*` rule for leases below applies.
+New directories get full access for their owner while the walker fills them, so a umask
+that takes search or write permission from the owner does no harm. Under a umask that takes
+read permission, the clone fails with `Io { code: EACCES }` and leaves nothing behind.
 Use a stable source when you need a consistent snapshot across files.
 
 ## Prewarmed CoW pool and isolated cache helpers
@@ -332,17 +335,22 @@ bcow.discard_fork("attempt")?
 
 - `fork(base_slot, dest)` checks the slot against its manifest, clones it under the
   `acquire_checkout` rules and writes a fork manifest `.bcow-fork.<hash>` beside
-  `dest`. Slot age does not matter. A missing slot fails with `NotFound`. The time
-  grows with the number of files. On an Apple silicon Mac with APFS, the best of 20
-  release-build runs took 1.6 ms for 26 files and 2.7 ms for 100. Filesystems
-  without reflinks copy bytes and take longer.
+  `dest`. The same random 128-bit `fork_id` is in the manifest and in the regular file
+  `.bcow-fork-id` in the root of the fork. Leave that file alone. Slot age does not
+  matter. A missing slot fails with `NotFound`. The time grows with the number of files.
+  On an Apple silicon Mac with APFS, the best of 20 release-build runs took 1.6 ms for
+  26 files and 2.7 ms for 100. That was measured before forks had an id file.
+  Filesystems without reflinks copy bytes and take longer.
 - `diff_fork` returns `added`, `modified` and `deleted` entries with kind, size, mode
   and modification time, parents before children. The manifest proves most files
   untouched by inode, size, modification time and change time. Every other file of
   equal size is compared byte by byte, so an edit that restores the old size and time is
   found too. Permission bits count as changes. Times, ownership and lease markers do not.
-  Only a regular file in the root of the fork counts as a lease marker. Directories and
-  nested entries with such a name are ordinary content.
+  Neither does `.bcow-fork-id`. Only a regular file in the root of the fork counts as a
+  lease marker or a fork id. Directories and nested entries with such a name are ordinary
+  content. Pool slots, fallback checkouts and cache clones leave a root file
+  `.bcow-fork-id` out, as they do with lease markers. `clone_tree` copies it like any file.
+  If the root of a slot has another entry of that name, `fork` fails with `Unsupported`.
 - `splice_fork(.., check_conflicts: true)` first compares every path in the delta with
   the slot. If the target differs anywhere, it fails with `ForkError.Conflict { paths }`
   and changes nothing. Changes to paths that the fork did not touch never conflict.
@@ -367,7 +375,14 @@ bcow.discard_fork("attempt")?
   outside UTF-8 count as `unsupported`, and `splice_fork` refuses such a fork.
 - `discard_fork` renames the fork away in one step and then removes it, including
   read-only and unreadable directories. It refuses any directory without a matching
-  fork manifest, so it cannot remove a project by mistake.
+  fork manifest with `InvalidPath`, so it cannot remove a project by mistake.
+- A manifest can outlive its fork, and filesystems such as ext4 give a free inode number
+  to the next directory. So device and inode are not enough. After the rename,
+  `discard_fork` also needs `.bcow-fork-id` to be a regular file with one link that holds
+  exactly the `fork_id` from the manifest. Otherwise the directory goes back to its path
+  and the call fails with `NotFound`. The `.bcow-held-*` rule for leases applies here too.
+- A fork made by an earlier build has no `fork_id`. `discard_fork` refuses it with
+  `InvalidPath`. Remove such a fork and its `.bcow-fork.<hash>` file yourself.
 
 ## Verify
 
@@ -389,6 +404,9 @@ probe for reflinks and exercise cross-device fallback when `/dev/shm` is on
 a separate filesystem. Both suites verify in-place writes, repeated filters,
 parallel failure order and a 256-file nested tree. Seeded property tests compare
 `diff_fork` and `splice_fork` with plain snapshots of random edits, and race tests
-check that every contested destination has one winner.
+check that every contested destination has one winner. `src/fork_id_tests.blood` replaces
+removed forks by other directories and also gives them the old inode number. Run it on ext4
+too, where the kernel recycles inode numbers by itself. It clones under hostile umasks as
+well, which is why `package.blood` lists the symbol `umask`. The library never calls it.
 
 MIT licensed.

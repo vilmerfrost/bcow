@@ -5,7 +5,7 @@ Package {
     caps: [.Fs, .Scheduler]
     test_caps: [.Fs, .Env, .Stdio, .Scheduler, .Clock]
     ffi: Ffi {
-        symbols: ["bcow_*"]
+        symbols: ["bcow_*", "umask"] // umask: fork_id_tests.blood only
         common: Link {
             c_sources: ["src/cow_shim.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror"]

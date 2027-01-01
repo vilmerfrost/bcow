@@ -1,7 +1,11 @@
 namespace bcow
 
 priv const FORK_PREFIX: str = ".bcow-fork."
-priv const FORK_SCHEMA_VERSION: u64 = 1
+// Version 2 added `fork_id`. Forks without one cannot prove what they are.
+priv const FORK_SCHEMA_VERSION: u64 = 2
+// A regular file in the root of every fork. Its whole content is the `fork_id`.
+priv const FORK_ID_FILE: str = ".bcow-fork-id"
+priv const FORK_ID_LEN: u64 = 32
 priv const MAX_MANIFEST_BYTES: u64 = 268435456
 priv const COMPARE_CHUNK: u64 = 65536
 
@@ -49,11 +53,14 @@ priv struct ForkRow { inode: u64, inode_hi: u64, size: u64, modified_ns: i64, ch
 priv struct NamedRow { path: str, row: ForkRow }
 
 // Lives beside the fork as `.bcow-fork.<hash of its name>`. It marks the directory
-// as a fork for discard_fork and spares diff_fork the unchanged files.
+// as a fork for discard_fork and spares diff_fork the unchanged files. It can outlive the
+// fork, and ext4 soon gives the old inode number to another directory. Only `fork_id`,
+// which is also inside the fork, tells the two apart.
 @derive(Eq, Show, std.Json)
 priv struct ForkManifest {
     schema_version: u64,
     slot_id: str,
+    fork_id: str,
     root_inode: u64,
     root_inode_hi: u64,
     files: Vec<NamedRow>,
@@ -62,6 +69,101 @@ priv struct ForkManifest {
 priv fn fork_manifest_name(leaf: str) -> str {
     let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(leaf).view_of()))
     "$FORK_PREFIX${digest[0..32]}"
+}
+
+// Random 128 bits as 32 hex digits. Each seed carries 64 bits of system entropy.
+// A virtual filesystem layer answers zeros, which would give every fork the same id.
+priv fn new_fork_id() -> str needs { std.sys.Fs } fails { std.os.Errno } {
+    let (_, high) = std.sys.Fs.temp_seed("bcow-fork")
+    let (_, low) = std.sys.Fs.temp_seed("bcow-fork")
+    if high == 0 && low == 0 { fail std.os.Errno { code: std.os.ENOTSUP } }
+    let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str("bcow.fork.v2\n$high\n$low").view_of()))
+    digest[0..FORK_ID_LEN].clone()
+}
+
+// Files that bcow itself puts into the root of a checkout. `rel` is relative to that root,
+// and the caller checks that the entry is a regular file.
+priv fn is_own_marker(rel: str) -> bool { rel == FORK_ID_FILE || is_lease_marker(rel) }
+
+// Put the id into a private stage, so that no published fork is without it. A slot with an
+// entry of that name cannot be forked, because the fork would hide or lose that entry.
+priv fn plant_fork_id(parent: std.os.DirFd, stage_name: str, fork_id: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = parent.open_dir_at_nofollow(stage_name)?
+    defer std.os.DirFd.close_quiet(move dir)
+    match try write_root_file(dir, FORK_ID_FILE, fork_id) {
+        .Ok(_) => {},
+        .Err(e) => fail std.os.Errno { code: if e.code == std.os.EEXIST { std.os.ENOTSUP } else { e.code } },
+    }
+}
+
+// The id inside a fork. A link, a hard link, a directory or a file of another length is none.
+priv fn read_fork_id(dir: std.os.DirFd) -> Option<str> needs { std.os.Libc } {
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let .Ok(fd) = try dir.open_at_bytes(FORK_ID_FILE, flags, 0u32) else { return .None }
+    defer std.os.close_quiet(move fd)
+    let .Ok(raw) = try fd.fstat() else { return .None }
+    if !is_fork_id_file(std.sys.stat_meta(raw)) { return .None }
+    let .Ok(bytes) = try read_fd_bounded(fd, FORK_ID_LEN) else { return .None }
+    let .Ok(text) = try bytes.to_str() else { return .None }
+    if text.len() == FORK_ID_LEN { .Some(move text) } else { .None }
+}
+
+priv fn is_fork_id_file(st: std.sys.Stat) -> bool { st.kind == .File && st.nlink == 1 && st.len == FORK_ID_LEN }
+
+priv fn set_mode_at(dir: std.os.DirFd, name: str, mode: u32) needs { std.os.Libc, CowSys } fails { std.os.Errno } {
+    provide { std.mem.Arena } { let _ = CowSys.chmod_at(dir.raw_fd(), c_name(name)?, mode)? }
+}
+
+// A user can take the read permission from every file in a fork. Lend it back for one look.
+priv fn holds_fork_id(dir: std.os.DirFd, fork_id: str) -> bool needs { std.os.Libc, CowSys } {
+    if read_fork_id(dir) is .Some(found) { return found == fork_id }
+    let .Ok(st) = try metadata(dir, FORK_ID_FILE) else { return false }
+    let mode = st.mode.to_u32() & 4095u32
+    if !is_fork_id_file(st) || (mode & 256u32) != 0u32 { return false }
+    if (try set_mode_at(dir, FORK_ID_FILE, mode | 256u32)).is_err() { return false }
+    if read_fork_id(dir) is .Some(found) && found == fork_id { return true }
+    best_effort(try set_mode_at(dir, FORK_ID_FILE, mode))
+    false
+}
+
+// True if the directory `name` carries exactly this id. Anything that cannot be read does
+// not. A directory that turns out to be a stranger gets its old permissions back.
+priv fn carries_fork_id(parent: std.os.DirFd, name: str, fork_id: str) -> bool needs { std.os.Libc, CowSys } {
+    let .Ok(st) = try metadata(parent, name) else { return false }
+    if st.kind != .Dir { return false }
+    let mode = st.mode.to_u32() & 4095u32
+    // Reading the id takes read and search permission.
+    let locked = (mode & 320u32) != 320u32
+    if locked && (try set_mode_at(parent, name, mode | 448u32)).is_err() { return false }
+    let same = match try parent.open_dir_at_nofollow(name) {
+        .Ok(dir) => {
+            defer std.os.DirFd.close_quiet(move dir)
+            holds_fork_id(dir, fork_id)
+        },
+        .Err(_) => false,
+    }
+    if locked && !same { best_effort(try set_mode_at(parent, name, mode)) }
+    same
+}
+
+// trash_entry for a fork. Device and inode alone never decide, because both come back.
+priv fn trash_fork(parent: std.os.DirFd, leaf: str, expected: Option<std.sys.FileId>, fork_id: str) -> bool
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno }
+{
+    if !still_names(parent, leaf, expected)? { return false }
+    let .Some(trash) = move_to_trash(parent, leaf, expected, .Some(fork_id.clone()))? else { return false }
+    empty_trash(parent, leaf, trash)?
+    true
+}
+
+// True if an open look already shows that this is no fork, so that it need not move at all.
+priv fn lacks_fork_id(parent: std.os.DirFd, leaf: str) -> bool needs { std.os.Libc } {
+    let .Ok(dir) = try parent.open_dir_at_nofollow(leaf) else { return false }
+    defer std.os.DirFd.close_quiet(move dir)
+    match try metadata(dir, FORK_ID_FILE) {
+        .Ok(st) => !is_fork_id_file(st),
+        .Err(e) => e.code == std.os.ENOENT,
+    }
 }
 
 priv fn fork_row(st: std.sys.Stat) -> ForkRow {
@@ -79,7 +181,7 @@ priv fn filesystem_now(dir: std.os.DirFd) -> i64 needs { std.os.Libc, std.sys.Fs
 
 // Scan a private stage before anyone else can write to it. A file that changed
 // in the current clock tick gets no row: a later write could keep the same time.
-priv fn scan_fork(parent: std.os.DirFd, stage_name: str, slot_id: str) -> ForkManifest
+priv fn scan_fork(parent: std.os.DirFd, stage_name: str, slot_id: str, fork_id: str) -> ForkManifest
     needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno }
 {
     let root = parent.open_dir_at_nofollow(stage_name)?
@@ -88,8 +190,8 @@ priv fn scan_fork(parent: std.os.DirFd, stage_name: str, slot_id: str) -> ForkMa
     let files = Vec.new<NamedRow>()
     scan_rows(root, "", tick, mut files)?
     let st = metadata(root, ".")?
-    ForkManifest { schema_version: FORK_SCHEMA_VERSION, slot_id: slot_id.clone(), root_inode: st.inode,
-        root_inode_hi: st.inode_hi, files: move files }
+    ForkManifest { schema_version: FORK_SCHEMA_VERSION, slot_id: slot_id.clone(), fork_id: fork_id.clone(),
+        root_inode: st.inode, root_inode_hi: st.inode_hi, files: move files }
 }
 
 priv fn scan_rows(dir: std.os.DirFd, prefix: str, tick: i64, mut out: Vec<NamedRow>)
@@ -121,7 +223,8 @@ priv fn write_fork_manifest(parent: std.os.DirFd, leaf: str, manifest: ForkManif
     parent.rename_at_bytes(temp, parent, fork_manifest_name(leaf))?
 }
 
-// The manifest that fork wrote for exactly this directory, if there is one.
+// The manifest beside `leaf`, if it names this inode. The inode can belong to a later
+// directory, so the caller must also find the manifest's `fork_id` inside the directory.
 priv fn read_fork_manifest(parent: std.os.DirFd, leaf: str, root: std.sys.Stat) -> Option<ForkManifest>
     needs { std.os.Libc }
 {
@@ -134,7 +237,7 @@ priv fn read_fork_manifest(parent: std.os.DirFd, leaf: str, root: std.sys.Stat) 
     let .Ok(text) = try bytes.to_str() else { return .None }
     let .Ok(found) = try std.json.decode<ForkManifest>(text) else { return .None }
     if found.schema_version != FORK_SCHEMA_VERSION || found.root_inode != root.inode ||
-        found.root_inode_hi != root.inode_hi { return .None }
+        found.root_inode_hi != root.inode_hi || found.fork_id.len() != FORK_ID_LEN { return .None }
     .Some(move found)
 }
 
@@ -169,7 +272,9 @@ priv fn resolve_slot(slot: PoolSlot) -> SlotRef needs { std.os.Libc } fails { Co
 /// Create an isolated copy-on-write workspace from an immutable pool slot. `dest`
 /// follows the `acquire_checkout` rules: it must be absent or an empty directory, and
 /// of several racing callers one wins. A slot that is gone fails with `NotFound`.
-/// The fork manifest `.bcow-fork.<hash>` appears beside `dest`.
+/// The fork manifest `.bcow-fork.<hash>` appears beside `dest`, and the marker file
+/// `.bcow-fork-id` in its root. Both hold the same random id, which `discard_fork` needs.
+/// A slot with its own root entry of that name fails with `Unsupported`.
 pub fn fork(base_slot: PoolSlot, dest: str) -> AcquireReceipt
     needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
 {
@@ -185,10 +290,15 @@ pub fn fork(base_slot: PoolSlot, dest: str) -> AcquireReceipt
     } catch { std.os.Errno { code } => fail classify(code) }
     let empty = check_dest_available(parent, parts.leaf)?
     defer close_pin(move empty)
+    let fork_id = try { new_fork_id()? } catch { std.os.Errno { code } => fail classify(code) }
     let manifest: Option<ForkManifest> = .None
     let unleased = no_lease()
     let made = acquire_from_slot(slot.spec, slot.info, dest, parent, parts, empty, mut unleased, base_slot.created_ms) { stage =>
-        match try scan_fork(parent, stage, base_slot.slot_id) {
+        let scanned = try {
+            plant_fork_id(parent, stage, fork_id)?
+            scan_fork(parent, stage, base_slot.slot_id, fork_id)?
+        }
+        match move scanned {
             .Ok(found) => {
                 manifest = .Some(move found)
                 .None
@@ -204,7 +314,7 @@ pub fn fork(base_slot: PoolSlot, dest: str) -> AcquireReceipt
             if (try metadata(parent, parts.leaf)) is .Ok(here) && here.inode == found.root_inode &&
                 here.inode_hi == found.root_inode_hi
             {
-                best_effort(try trash_entry(parent, parts.leaf, here.file_id()))
+                best_effort(try trash_fork(parent, parts.leaf, here.file_id(), fork_id))
             }
             fail classify(code)
         },
@@ -329,8 +439,8 @@ priv fn diff_dirs(base: std.os.DirFd, work: std.os.DirFd, prefix: str,
     let old = checked_names(base, mut delta.unsupported)?
     let now = Vec.new<str>()
     for name in checked_names(work, mut delta.unsupported)? {
-        // Only a regular file in the root can be a lease marker. A directory of that name is user data.
-        if prefix.is_empty() && is_lease_marker(name) && metadata(work, name)?.kind == .File { continue }
+        // Only a regular file in the root can be a marker of ours. A directory of that name is user data.
+        if prefix.is_empty() && is_own_marker(name) && metadata(work, name)?.kind == .File { continue }
         now.push(name.clone())
     }
     let i = 0u64
@@ -353,7 +463,7 @@ priv fn diff_dirs(base: std.os.DirFd, work: std.os.DirFd, prefix: str,
 /// Compare a fork with its base slot. Files that the fork manifest proves untouched
 /// cost one `fstatat`. Every other file of equal size is compared byte by byte, so a
 /// write that restores the old size and times is still found. Permission bits count
-/// as changes. Times, ownership and the lease marker files in the fork's root do not.
+/// as changes. Times, ownership and the lease and fork id files in the fork's root do not.
 pub fn diff_fork(base_slot: PoolSlot, fork_dir: str) -> ForkDelta needs { std.os.Libc } fails { CowError } {
     let _ = resolve_slot(base_slot)?
     let delta = ForkDelta { slot_id: base_slot.slot_id.clone(), added: [], modified: [], deleted: [], unsupported: 0 }
@@ -368,7 +478,9 @@ pub fn diff_fork(base_slot: PoolSlot, fork_dir: str) -> ForkDelta needs { std.os
         let old = metadata(base, ".")?
         let now = metadata(work, ".")?
         let rows = Map.new<str, ForkRow>()
-        if read_fork_manifest(parent, parts.leaf, now) is .Some(found) && found.slot_id == base_slot.slot_id {
+        if read_fork_manifest(parent, parts.leaf, now) is .Some(found) && found.slot_id == base_slot.slot_id &&
+            read_fork_id(work) is .Some(id) && id == found.fork_id
+        {
             for file in found.files { let _ = rows.insert(file.path.clone(), file.row) }
         }
         if permissions(old) != permissions(now) { delta.modified.push(entry_of(".", .Dir, now, false)) }
@@ -379,7 +491,11 @@ pub fn diff_fork(base_slot: PoolSlot, fork_dir: str) -> ForkDelta needs { std.os
 
 /// Throw a fork away: one atomic rename to a private name, then the removal, which
 /// also handles read-only and unreadable directories. A directory without a matching
-/// fork manifest fails with `InvalidPath` and stays untouched.
+/// fork manifest fails with `InvalidPath` and stays untouched. So does one that only got
+/// the inode number of a removed fork, but with `NotFound`: after the rename, the file
+/// `.bcow-fork-id` in the directory must hold the id from the manifest, or the directory
+/// goes back. If the path is taken again by then, the call fails with `AlreadyExists`, and
+/// the directory stays beside it as `.bcow-held-<pid>-<nonce>`.
 pub fn discard_fork(fork_dir: str) needs { std.os.Libc, CowSys, std.sys.Fs } fails { CowError } {
     validate_dir_path(fork_dir)?
     try {
@@ -388,9 +504,10 @@ pub fn discard_fork(fork_dir: str) needs { std.os.Libc, CowSys, std.sys.Fs } fai
         defer std.os.DirFd.close_quiet(move parent)
         let st = metadata(parent, parts.leaf)?
         if st.kind == .Symlink { fail std.os.Errno { code: std.os.ELOOP } }
-        if st.kind != .Dir || read_fork_manifest(parent, parts.leaf, st).is_none() {
-            fail std.os.Errno { code: std.os.EINVAL }
+        if st.kind != .Dir { fail std.os.Errno { code: std.os.EINVAL } }
+        let .Some(found) = read_fork_manifest(parent, parts.leaf, st) else { fail std.os.Errno { code: std.os.EINVAL } }
+        if lacks_fork_id(parent, parts.leaf) || !trash_fork(parent, parts.leaf, st.file_id(), found.fork_id)? {
+            fail std.os.Errno { code: std.os.ENOENT }
         }
-        if !trash_entry(parent, parts.leaf, st.file_id())? { fail std.os.Errno { code: std.os.ENOENT } }
     } catch { std.os.Errno { code } => fail classify(code) }
 }

@@ -11,6 +11,8 @@ priv fn snapshot_into(root: str, rel: str, mut out: Map<str, str>) needs { std.s
     for entry in std.sys.Fs.list(if rel.is_empty() { root.clone() } else { "$root/$rel" })? {
         let path = child_path(rel, entry.name)
         let st = std.sys.Fs.lstat("$root/$path")?
+        // The id file of a fork is not content. Its own tests are in fork_id_tests.blood.
+        if path == FORK_ID_FILE && st.kind == .File { continue }
         let mode = st.mode & 511u16
         match st.kind {
             .Dir => {

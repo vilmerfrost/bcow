@@ -1,0 +1,282 @@
+namespace bcow
+
+// Make the manifest beside `leaf` name the directory that is there now. That is what an
+// inode number that came back looks like, on every filesystem. Returns the manifest's id.
+priv fn recycle_inode(parent: std.os.DirFd, root: str, leaf: str) -> str
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let old = std.json.decode<ForkManifest>(std.sys.Fs.read_text("$root/${fork_manifest_name(leaf)}")?)?
+    let st = metadata(parent, leaf)?
+    let id = old.fork_id.clone()
+    write_fork_manifest(parent, leaf, ForkManifest { root_inode: st.inode, root_inode_hi: st.inode_hi, ..old })?
+    id
+}
+
+priv fn leftovers_in(path: str) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let count = 0u64
+    for name in names_in(path)? {
+        if name.starts_with(HELD_PREFIX) || name.starts_with(DROP_PREFIX) || name.starts_with(ACQ_STAGE_PREFIX) { count = count + 1 }
+    }
+    count
+}
+
+// Put a new directory at `path`, with the inode number `wanted` if the system hands it out
+// again within a few tries. APFS never does, and ext4 nearly always does.
+priv fn create_with_inode(root: str, path: str, wanted: Option<std.sys.FileId>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tries = if std.os.target() is .Linux { 200u64 } else { 1u64 }
+    let made = Vec.new<str>()
+    for i in 0..tries {
+        let spare = "$root/spare-$i"
+        std.sys.Fs.create_dir(spare)?
+        made.push(spare.clone())
+        if std.sys.Fs.lstat(spare)?.file_id() == wanted { break }
+    }
+    std.sys.Fs.rename(made[made.len() - 1], path)?
+    for i in 0..made.len() - 1 { std.sys.Fs.remove_tree(made[i])? }
+}
+
+test "a directory that replaced a removed fork survives a discard" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-replaced")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.write_text("$root/src/value", "v")?
+        let b = bench(root)?
+        let recycled = 0u64
+        for round in 0..24 {
+            let work = "$root/work-$round"
+            let _ = fork(b.slot, work)?
+            let before = std.sys.Fs.lstat(work)?.file_id()
+            std.sys.Fs.remove_tree(work)?
+            // Twenty plain directories, and then four fresh checkouts.
+            if round < 20 { create_with_inode(root, work, before)? }
+            else { let _ = acquire_checkout(b.spec, "fp", work, "$root/src", 1100)? }
+            std.sys.write_text("$work/sentinel", "keep")?
+            if std.sys.Fs.lstat(work)?.file_id() == before { recycled = recycled + 1 }
+            assert (try discard_fork(work)) is .Err(CowError.NotFound) | .Err(CowError.InvalidPath)
+            assert std.sys.Fs.read_text("$work/sentinel")? == "keep"
+        }
+        assert leftovers_in(root)? == 0
+        std.sys.Stdio.eprintln("inode numbers recycled: $recycled of 24, directories deleted: 0")
+    }
+}
+
+test "only the exact id in a plain root file makes a recycled inode a fork" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-recycled")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.write_text("$root/src/value", "v")?
+        let b = bench(root)?
+        let parent = directory(root)?
+        defer std.os.DirFd.close_quiet(move parent)
+        for how in ["absent", "wrong", "longer", "empty", "link", "hard", "dir", "nested", "locked"] {
+            let work = "$root/work-$how"
+            let marker = "$work/$FORK_ID_FILE"
+            let _ = fork(b.slot, work)?
+            std.sys.Fs.remove_tree(work)?
+            std.sys.Fs.make_dir_all("$work/sub")?
+            std.sys.write_text("$work/sentinel", "keep")?
+            let id = recycle_inode(parent, root, "work-$how")?
+            let wrong = "0123456789abcdef0123456789abcdef"
+            assert id.len() == 32 && id != wrong
+            std.sys.write_text("$root/outside-$how", id)?
+            match how {
+                "wrong" => std.sys.write_text(marker, wrong)?,
+                "longer" => std.sys.write_text(marker, "$id\n")?,
+                "empty" => std.sys.write_text(marker, "")?,
+                "link" => std.sys.Fs.symlink("$root/outside-$how", marker)?,
+                "hard" => std.sys.Fs.link_os(std.path.OsPath.from_str("$root/outside-$how"), std.path.OsPath.from_str(marker))?,
+                "dir" => std.sys.Fs.create_dir(marker)?,
+                "nested" => std.sys.write_text("$work/sub/$FORK_ID_FILE", id)?,
+                "locked" => {
+                    // Nothing in here can be read, so the look inside has to lend itself the permissions.
+                    std.sys.write_text(marker, wrong)?
+                    chmod_path(marker, 0u32)?
+                    chmod_path(work, 0u32)?
+                },
+                _ => {},
+            }
+            let st = metadata(parent, "work-$how")?
+            assert (try discard_fork(work)) == .Err(CowError.NotFound)
+            // The check after the rename must refuse on its own, without the look before it.
+            assert !trash_fork(parent, "work-$how", st.file_id(), id)?
+            let now = metadata(parent, "work-$how")?
+            assert now.file_id() == st.file_id() && now.mode == st.mode
+            if how == "locked" {
+                set_mode_at(parent, "work-$how", 448u32)?
+                assert (std.sys.Fs.lstat(marker)?.mode & 511u16) == 0u16
+            }
+            assert std.sys.Fs.read_text("$work/sentinel")? == "keep"
+            assert leftovers_in(root)? == 0
+
+            // With the right file in place, the same directory is the fork and goes.
+            if how == "absent" {
+                std.sys.write_text(marker, id)?
+                discard_fork(work)?
+                assert !std.sys.Fs.exists(work)?
+            }
+        }
+    }
+}
+
+test "the fork id stays out of diffs, splices, slots and clones but user entries do not" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-fork-id")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$root/src/sub")?
+        std.sys.write_text("$root/src/sub/$FORK_ID_FILE", "nested user data")?
+        let b = bench(root)?
+        let _ = fork(b.slot, "$root/one")?
+        let _ = fork(b.slot, "$root/two")?
+        let one = std.sys.Fs.read_text("$root/one/$FORK_ID_FILE")?
+        assert one.len() == 32 && one != std.sys.Fs.read_text("$root/two/$FORK_ID_FILE")?
+        assert diff_fork(b.slot, "$root/one")?.is_empty()
+
+        // A nested file of that name is content.
+        std.sys.write_text("$root/one/sub/$FORK_ID_FILE", "changed by the user")?
+        std.sys.Fs.create_dir("$root/one/new")?
+        std.sys.write_text("$root/one/new/$FORK_ID_FILE", one)?
+        let delta = diff_fork(b.slot, "$root/one")?
+        assert paths_of(delta.modified) == ["sub/$FORK_ID_FILE"]
+        assert paths_of(delta.added) == ["new", "new/$FORK_ID_FILE"] && delta.deleted.is_empty()
+        let _ = splice_fork(b.slot, "$root/one", "$root/src", true)?
+        assert names_in("$root/src")? == ["new", "sub"]
+        assert std.sys.Fs.read_text("$root/src/sub/$FORK_ID_FILE")? == "changed by the user"
+
+        // A fork of a fork, and a clone of one, are new trees without the old id.
+        let again = seed_slot(b.spec, "$root/one", "fp2", 2000)?
+        assert names_in("${again.path}/tree")? == ["new", "sub"]
+        let _ = clone_cache_isolated("$root/one", "$root/cache")?
+        assert names_in("$root/cache")? == ["new", "sub"]
+        let _ = fork(again, "$root/three")?
+        assert std.sys.Fs.read_text("$root/three/$FORK_ID_FILE")? != one
+
+        // A directory of that name in the root is content too. Without its id, a fork stays.
+        std.sys.Fs.remove("$root/two/$FORK_ID_FILE")?
+        assert diff_fork(b.slot, "$root/two")?.is_empty()
+        std.sys.Fs.create_dir("$root/two/$FORK_ID_FILE")?
+        assert paths_of(diff_fork(b.slot, "$root/two")?.added) == [FORK_ID_FILE]
+        assert (try discard_fork("$root/two")) == .Err(CowError.NotFound)
+
+        // A slot that has such an entry itself cannot be forked.
+        let taken = seed_slot(b.spec, "$root/two", "fp3", 3000)?
+        assert names_in("${taken.path}/tree")? == [FORK_ID_FILE, "sub"]
+        assert (try fork(taken, "$root/four")) == .Err(CowError.Unsupported)
+        assert !std.sys.Fs.exists("$root/four")? && leftovers_in(root)? == 0
+
+        for name in ["one", "three"] { discard_fork("$root/$name")? }
+        assert names_in(root)? == [fork_manifest_name("two"), "cache", "pool", "src", "two"]
+    }
+}
+
+test "a fork without any permissions left can still be discarded" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-fork-locked")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        defer wipe(root)?
+        std.sys.Fs.make_dir_all("$root/src/sub")?
+        std.sys.write_text("$root/src/sub/file", "v")?
+        chmod_path("$root/src", 365u32)?
+        let b = bench(root)?
+        chmod_path("$root/src", 448u32)?
+        for mode in [0u32, 128u32, 256u32, 64u32, 365u32] {
+            let _ = fork(b.slot, "$root/work")?
+            // The id goes into a read-only root as well, and the root keeps its mode.
+            assert (std.sys.Fs.lstat("$root/work")?.mode & 511u16) == 365u16
+            chmod_path("$root/work/$FORK_ID_FILE", 0u32)?
+            chmod_path("$root/work/sub", 0u32)?
+            chmod_path("$root/work", mode)?
+            discard_fork("$root/work")?
+            assert names_in(root)? == ["pool", "src"]
+        }
+    }
+}
+
+// The umask belongs to the process, and every test runs in its own one.
+priv extern service UmaskSys { fn umask(mask: u32) -> u32 = "umask" }
+
+test "a clone under a hostile umask is complete or leaves nothing behind" {
+    provide { std.sys.Host, std.os.Libc, CowSys, UmaskSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-umask")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        defer wipe(root)?
+        base_source("$root/src")?
+        let want = snapshot("$root/src")?
+        let b = bench(root)?
+        let _ = fork(b.slot, "$root/work")?
+        std.sys.write_text("$root/work/top", "from the fork")?
+        let _ = acquire_checkout(b.spec, "fp", "$root/target", "$root/src", 1100)?
+        let intact = snapshot("$root/target")?
+        let names = names_in(root)?
+        // The owner loses search, write, both, read, and then everything.
+        for mask in [64u32, 128u32, 192u32, 256u32, 448u32] {
+            let old = UmaskSys.umask(mask) & 511u32
+            let plain = try clone_tree("$root/src", "$root/out", [], true)
+            let picked = try clone_tree_where("$root/src", "$root/out2", true) { _, _ => true }
+            let spliced = try splice_fork(b.slot, "$root/work", "$root/target", true)
+            let _ = UmaskSys.umask(old)
+            if mask < 256u32 {
+                assert plain.is_ok() && picked.is_ok() && spliced.is_ok()
+                for out in ["out", "out2"] {
+                    assert snapshot("$root/$out")? == want
+                    wipe("$root/$out")?
+                    std.sys.Fs.remove_tree("$root/$out")?
+                }
+                std.sys.write_text("$root/target/top", "top level")?
+            } else {
+                let refused = CowError.Io { code: std.os.EACCES }
+                assert plain == .Err(refused) && picked == .Err(refused)
+                assert spliced == .Err(ForkError.Cow { error: refused })
+            }
+            assert names_in(root)? == names && snapshot("$root/target")? == intact
+        }
+    }
+}
+
+test "a directory that the umask locked is opened or taken away" {
+    provide { std.sys.Host, std.os.Libc, CowSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-locked-new")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        let parent = directory(root)?
+        defer std.os.DirFd.close_quiet(move parent)
+        // What mkdir with mode 0700 leaves under the umasks 0100, 0200 and 0300.
+        for mode in [384u32, 320u32, 256u32] {
+            std.sys.Fs.create_dir("$root/new")?
+            chmod_path("$root/new", mode)?
+            let made = open_created(parent, "new")?
+            defer std.os.DirFd.close_quiet(move made)
+            assert (std.sys.Fs.lstat("$root/new")?.mode & 511u16) == 448u16
+            parent.unlink_at("new", std.os.AT_REMOVEDIR)?
+        }
+        // Without read permission it cannot be opened, so it goes. A full one is not ours.
+        std.sys.Fs.create_dir("$root/new")?
+        chmod_path("$root/new", 192u32)?
+        for (leaf, mode) in [("search", 384u32), ("read", 192u32)] {
+            std.sys.Fs.create_dir("$root/$leaf")?
+            std.sys.write_text("$root/$leaf/precious", "keep")?
+            chmod_path("$root/$leaf", mode)?
+        }
+        for (leaf, code) in [("new", std.os.EACCES), ("search", std.os.EEXIST), ("read", std.os.EACCES)] {
+            match try open_created(parent, leaf) {
+                .Ok(wrong) => {
+                    std.os.DirFd.close_quiet(move wrong)
+                    assert false
+                },
+                .Err(e) => assert e.code == code,
+            }
+        }
+        assert names_in(root)? == ["read", "search"]
+        assert (std.sys.Fs.lstat("$root/search")?.mode & 511u16) == 384u16
+        for leaf in ["read", "search"] {
+            set_mode_at(parent, leaf, 448u32)?
+            assert std.sys.Fs.read_text("$root/$leaf/precious")? == "keep"
+        }
+    }
+}

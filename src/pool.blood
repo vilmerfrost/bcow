@@ -433,6 +433,11 @@ priv fn prune_pool_entry(key_dir: std.os.DirFd, name: str) -> bool
 priv fn is_dir_empty(borrowed: std.os.DirFd) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     let dir = reopen(borrowed)?
     defer std.os.DirFd.close_quiet(move dir)
+    lists_nothing(dir)?
+}
+
+// Moves the offset of `dir` itself, so it needs no search permission. Only for a fresh descriptor.
+priv fn lists_nothing(dir: std.os.DirFd) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     let cursor = std.os.DirCursor.new()
     let buffer = std.bytes.Bytes.new()
     let entry = cursor.next(dir, mut buffer, 4096)?
@@ -695,7 +700,7 @@ priv fn clone_tree_staged_into_dest(src_dir: str, dest_dir: str,
     let stage_name = "$ACQ_STAGE_PREFIX$pid-$nonce"
     let stage_path = join_parent_leaf(dest_parts.parent, stage_name)
     errdefer { let _ = try remove_entry_at(dest_parent, stage_name) }
-    let stats = clone_tree_where(src_dir, stage_path, true) { rel, is_dir => is_dir || !is_lease_marker(rel) }?
+    let stats = clone_tree_where(src_dir, stage_path, true) { rel, is_dir => is_dir || !is_own_marker(rel) }?
     let (isolated, actual_files) = verify_tree_isolated_and_count(src_dir, stage_path)
     let probe_dir = if dest_parts.parent.is_empty() { "." } else { dest_parts.parent }
     let method = cow_method_for_walk(stats, probe_dir)
@@ -761,8 +766,8 @@ pub fn seed_slot(spec: PoolSpec, source_dir: str, fingerprint: str, now_ms: u64)
     errdefer { let _ = try remove_entry_at(key_dir, stage_name) }
     let stage_path = join_path(key_path, stage_name)
     let tree_path = join_path(stage_path, "tree")
-    // A lease marker belongs to one checkout and must not reach its clones.
-    let cloned = clone_tree_where(source_dir, tree_path, true) { rel, is_dir => is_dir || !is_lease_marker(rel) }?
+    // A lease marker or a fork id belongs to one checkout and must not reach its clones.
+    let cloned = clone_tree_where(source_dir, tree_path, true) { rel, is_dir => is_dir || !is_own_marker(rel) }?
     let file_count = cloned.files_cloned_cow + cloned.files_copied_fallback
     let tag = compute_integrity_tag(
         slot_id,

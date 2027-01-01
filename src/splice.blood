@@ -490,10 +490,7 @@ priv fn splice_into(base: std.os.DirFd, work: std.os.DirFd, target: std.os.DirFd
     let (pid, nonce) = std.sys.Fs.temp_seed("bcow-splice")
     let stage_name = "$SPLICE_PREFIX$pid-$nonce"
     let old_root = try { unlock_dir(target)? } catch { std.os.Errno { code } => fail os_failure(code) }
-    let stage = match try {
-        target.mkdir_at_bytes(stage_name, 448u32)?
-        target.open_dir_at_nofollow(stage_name)?
-    } {
+    let stage = match try make_private_dir(target, stage_name) {
         .Ok(dir) => move dir,
         .Err(e) => {
             relock_dir(target, old_root)
