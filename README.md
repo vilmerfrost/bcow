@@ -290,6 +290,12 @@ let swept = bcow.reap_dead_leases("work", now_ms, 3600000)?
   checkout and a random `lease_id` that is also inside the marker. An old lease cannot
   renew, detach or remove a later checkout at the same path, even if process id and
   timestamp are the same.
+- Removal checks the identity again after the rename. If another process swapped in a
+  different directory in between, that directory goes back to its path and the call
+  fails with `NotFound`. If the path is taken again by then, nothing is replaced or
+  deleted: the call fails with `AlreadyExists`, and the directory stays beside the path
+  as `.bcow-held-<pid>-<nonce>`. The reaper never removes a directory for that name, so
+  look inside and remove or rename it yourself. A crash at that moment can leave one too.
 - `reap_dead_leases(dir, now_ms, max_age_ms)` looks at the directories directly
   below `dir`. It removes a leased checkout if its process is gone or its lease is
   older than `max_age_ms`, even if that process still runs. Renew long jobs, or pass
@@ -337,8 +343,12 @@ bcow.discard_fork("attempt")?
   place of a parent directory fails with `Conflict`. An entry that is already gone is fine.
 - A rename that changes only the case of a name (`item` to `Item`) is no conflict on a
   filesystem that ignores case, such as the default APFS. The old entry moves into the
-  private stage before the new name appears. A target that already uses the new spelling
-  still conflicts.
+  private stage before the new name appears.
+- Names are compared letter for letter with the directory listing, on every filesystem.
+  If the target renamed `item` to `Item`, or a directory above it, a checked splice that
+  touches `item` fails with `Conflict` and deletes nothing. Without checks, the fork wins,
+  a replaced file keeps the target's spelling, and an undo restores that spelling. If
+  several hard links make the spelling ambiguous, the splice fails with `Conflict`.
 - Each file changes in one atomic rename, and any failure undoes the earlier steps.
   The splice as a whole is not one atomic step for a reader, and it does not sync to
   stable storage. Keep the fork quiet during a splice, and do not write to the same

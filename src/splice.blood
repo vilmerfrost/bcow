@@ -48,6 +48,7 @@ priv struct SpliceRun {
     names: u64,
     undo: Vec<Undo>,
     receipt: SpliceReceipt,
+    listed: Map<str, Set<str>>,
 }
 
 priv fn parent_of(rel: str) -> str {
@@ -116,11 +117,60 @@ priv fn is_respelled(target: std.os.DirFd, path: str, found: std.sys.Stat, gone:
     respelled
 }
 
+// True if the listing of `dir` shows exactly `leaf`. A lookup alone also succeeds under
+// another spelling where case is ignored. `listed` keeps one listing per directory.
+priv fn lists(dir: std.os.DirFd, above: str, leaf: str, mut listed: Map<str, Set<str>>) -> bool
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    if !listed.contains(above) {
+        let names = Set.new<str>()
+        for name in list_dir_names(dir)? { let _ = names.insert(name.clone()) }
+        let _ = listed.insert(above.clone(), move names)
+    }
+    listed.get_view(above) is .Some(names) && names.contains(leaf)
+}
+
+// True if every component of an existing path has exactly this spelling in the target.
+priv fn exact_path(target: std.os.DirFd, rel: str, mut listed: Map<str, Set<str>>) -> bool
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    if rel.is_empty() || rel == "." { return true }
+    let above = parent_of(rel)
+    if !exact_path(target, above, mut listed)? { return false }
+    let dir = open_below(target, above)?
+    defer std.os.DirFd.close_quiet(move dir)
+    lists(dir, above, leaf_of(rel), mut listed)?
+}
+
+// The target's own spelling of the entry that `rel` finds, so that an undo brings back
+// that name. A checked splice accepts no other spelling than the one in the delta.
+priv fn real_path(dir: std.os.DirFd, rel: str, found: std.sys.Stat, mut run: SpliceRun) -> str
+    needs { std.os.Libc } fails { std.os.Errno, Diverged }
+{
+    let above = parent_of(rel)
+    let leaf = leaf_of(rel)
+    if lists(dir, above, leaf, mut run.listed)? { return rel.clone() }
+    if run.check { fail Diverged { path: rel.clone() } }
+    let same = Vec.new<str>()
+    let folded = Vec.new<str>()
+    for name in list_dir_names(dir)? {
+        if metadata(dir, name)?.file_id() != found.file_id() { continue }
+        if std.text.eq_ignore_ascii_case(name, leaf) { folded.push(name.clone()) }
+        same.push(name.clone())
+    }
+    // Hard links share one identity. Only the letters tell them apart.
+    if same.len() == 1 { return child_path(above, same[0]) }
+    if folded.len() == 1 { return child_path(above, folded[0]) }
+    fail Diverged { path: rel.clone() }
+}
+
 // True while the target still holds exactly what the slot held at `rel`.
-priv fn matches_base(base: std.os.DirFd, target: std.os.DirFd, rel: str, deleted: bool, mut seen: Map<str, std.sys.Stat>) -> bool
+priv fn matches_base(base: std.os.DirFd, target: std.os.DirFd, rel: str, deleted: bool,
+    mut seen: Map<str, std.sys.Stat>, mut listed: Map<str, Set<str>>) -> bool
     needs { std.os.Libc } fails { std.os.Errno }
 {
     let .Some(now) = stat_below(target, rel)? else { return false }
+    if !exact_path(target, rel, mut listed)? { return false }
     let .Some(old) = stat_below(base, rel)? else { return false }
     if old.kind != now.kind || permissions(old) != permissions(now) { return false }
     if old.kind == .Dir {
@@ -154,19 +204,21 @@ priv fn find_conflicts(base: std.os.DirFd, target: std.os.DirFd, delta: ForkDelt
     let out = Vec.new<str>()
     let gone = Set.new<str>()
     let made = Set.new<str>()
+    let listed = Map.new<str, Set<str>>()
     for entry in delta.deleted {
         let _ = gone.insert(entry.path.clone())
-        if !matches_base(base, target, entry.path, true, mut seen)? { out.push(entry.path.clone()) }
+        if !matches_base(base, target, entry.path, true, mut seen, mut listed)? { out.push(entry.path.clone()) }
     }
     for entry in delta.modified {
-        if !matches_base(base, target, entry.path, false, mut seen)? { out.push(entry.path.clone()) }
+        if !matches_base(base, target, entry.path, false, mut seen, mut listed)? { out.push(entry.path.clone()) }
     }
     for entry in delta.added {
         if entry.kind is .Dir { let _ = made.insert(entry.path.clone()) }
         let above = parent_of(entry.path)
         // The deletion check covers a path that changed kind, and a new parent covers its children.
         if gone.contains(entry.path) || made.contains(above) { continue }
-        let parent_ready = above.is_empty() || ((stat_below(target, above)?) is .Some(st) && st.kind == .Dir)
+        let parent_ready = above.is_empty() ||
+            ((stat_below(target, above)?) is .Some(st) && st.kind == .Dir && exact_path(target, above, mut listed)?)
         // Deletions run first and move the old spelling into the stage, which frees the new one.
         let free = match stat_below(target, entry.path)? {
             .None => true,
@@ -225,10 +277,11 @@ priv fn remove_step(target: std.os.DirFd, stage: std.os.DirFd, entry: ForkEntry,
     defer std.os.DirFd.close_quiet(move dir)
     let old = unlock_dir(dir)?
     defer relock_dir(dir, old)
-    let leaf = leaf_of(entry.path)
+    let real = real_path(dir, entry.path, now, mut run)?
+    let leaf = leaf_of(real)
     if entry.kind is .Dir {
         match try dir.unlink_at(leaf, std.os.AT_REMOVEDIR) {
-            .Ok(_) => run.undo.push(.MakeDir { path: entry.path.clone(), mode: permissions(now) }),
+            .Ok(_) => run.undo.push(.MakeDir { path: real, mode: permissions(now) }),
             .Err(e) => {
                 if e.code != std.os.ENOTEMPTY && e.code != std.os.EEXIST { fail e }
                 if run.check { fail Diverged { path: entry.path.clone() } }
@@ -240,7 +293,7 @@ priv fn remove_step(target: std.os.DirFd, stage: std.os.DirFd, entry: ForkEntry,
         check_version(entry.path, now, seen, run.check)?
         let backup = next_name("b", mut run)
         dir.rename_at_bytes(leaf, stage, backup)?
-        run.undo.push(.Restore { path: entry.path.clone(), backup })
+        run.undo.push(.Restore { path: real, backup })
     }
     run.receipt.deleted = run.receipt.deleted + 1
 }
@@ -301,7 +354,7 @@ priv fn put_step(work: std.os.DirFd, target: std.os.DirFd, stage: std.os.DirFd, 
     }
     let work_dir = open_below(work, parent_of(entry.path))?
     defer std.os.DirFd.close_quiet(move work_dir)
-    if now.is_none() {
+    let .Some(there) = now else {
         match try place(work_dir, leaf, dir, leaf, entry.kind, mut run) {
             .Ok(_) => run.undo.push(.RemoveFile { path: entry.path.clone() }),
             .Err(e) => {
@@ -311,16 +364,19 @@ priv fn put_step(work: std.os.DirFd, target: std.os.DirFd, stage: std.os.DirFd, 
         }
         return
     }
+    // A replaced entry keeps the target's spelling, before and after an undo.
+    let real = real_path(dir, entry.path, there, mut run)?
+    let old_leaf = leaf_of(real)
     let ready = next_name("n", mut run)
     place(work_dir, leaf, stage, ready, entry.kind, mut run)?
     let backup = next_name("b", mut run)
     // A second link keeps the very same file for an undo. Copy where links are refused.
-    let linked = (try dir.link_at_bytes(leaf, stage, backup, 0)).is_ok()
-    if !linked { let _ = clone_at(dir, leaf, stage, backup, true)? }
-    let held = if linked { metadata(stage, backup)? } else { metadata(dir, leaf)? }
+    let linked = (try dir.link_at_bytes(old_leaf, stage, backup, 0)).is_ok()
+    if !linked { let _ = clone_at(dir, old_leaf, stage, backup, true)? }
+    let held = if linked { metadata(stage, backup)? } else { metadata(dir, old_leaf)? }
     check_version(entry.path, held, seen, run.check)?
-    stage.rename_at_bytes(ready, dir, leaf)?
-    run.undo.push(.Restore { path: entry.path.clone(), backup })
+    stage.rename_at_bytes(ready, dir, old_leaf)?
+    run.undo.push(.Restore { path: real, backup })
 }
 
 priv fn mode_step(target: std.os.DirFd, entry: ForkEntry, mut run: SpliceRun) needs { std.os.Libc } fails { std.os.Errno } {
@@ -422,7 +478,8 @@ priv fn splice_into(base: std.os.DirFd, work: std.os.DirFd, target: std.os.DirFd
     delta: ForkDelta, check: bool) -> SpliceReceipt
     needs { std.os.Libc, CowSys, std.sys.Fs } fails { ForkError }
 {
-    let run = SpliceRun { check, names: 0, undo: Vec.new<Undo>(), receipt: SpliceReceipt { target_path: target_dir.clone() } }
+    let run = SpliceRun { check, names: 0, undo: Vec.new<Undo>(), receipt: SpliceReceipt { target_path: target_dir.clone() },
+        listed: Map.new<str, Set<str>>() }
     if delta.is_empty() { return run.receipt }
     let seen = Map.new<str, std.sys.Stat>()
     if check {
@@ -472,6 +529,8 @@ priv fn splice_into(base: std.os.DirFd, work: std.os.DirFd, target: std.os.DirFd
 /// `Conflict`, names the paths and changes nothing. Without it, the fork wins over
 /// changed files, but links in parent paths and file-for-directory swaps still fail.
 /// A rename that changes only the case of a name works on filesystems that ignore case.
+/// Names must match the slot letter for letter there too: `Item` in place of `item` is a
+/// conflict. Without checks, a replaced file keeps the spelling that the target uses.
 ///
 /// Each file changes in one atomic rename. The whole splice is not one atomic step for
 /// readers, but any failure undoes the steps already made. The caller must keep the fork

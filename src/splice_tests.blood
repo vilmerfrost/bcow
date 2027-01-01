@@ -73,14 +73,17 @@ test "a rename that changes only the case is no conflict" {
         assert paths == ["item"]
         // So does one that already uses the new name, also as a hard link to the old file.
         let _ = acquire_checkout(b.spec, "fp", "$root/taken", "$root/src", 1100)?
+        let blocked: Vec<str> = ["Item"]
         if std.sys.Fs.exists("$root/taken/Item")? {
             std.sys.Fs.rename("$root/taken/item", "$root/taken/Item")?
+            // Here the old name is gone as well.
+            blocked.push("item")
         } else {
             std.sys.Fs.link_os(std.path.OsPath.from_str("$root/taken/item"), std.path.OsPath.from_str("$root/taken/Item"))?
         }
         let held = snapshot("$root/taken")?
         let .Err(.Conflict { paths }) = try splice_fork(b.slot, "$root/work", "$root/taken", true) else { assert false; return }
-        assert paths == ["Item"] && snapshot("$root/taken")? == held
+        assert paths == blocked && snapshot("$root/taken")? == held
 
         // A later failure brings the old spelling back.
         let _ = acquire_checkout(b.spec, "fp", "$root/undone", "$root/src", 1100)?
@@ -89,6 +92,94 @@ test "a rename that changes only the case is no conflict" {
         chmod_path("$root/work/zz", 0u32)?
         assert (try splice_fork(b.slot, "$root/work", "$root/undone", true)) is .Err(.Cow { .. })
         assert snapshot("$root/undone")? == intact
+    }
+}
+
+test "a target that respelled a name conflicts and keeps its entry" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-respelled")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$root/src/dir")?
+        std.sys.write_text("$root/src/item", "one")?
+        std.sys.write_text("$root/src/dir/leaf", "two")?
+        let b = bench(root)?
+        for name in ["item", "dir"] {
+            let target = "$root/target-$name"
+            let _ = acquire_checkout(b.spec, "fp", target, "$root/src", 1100)?
+            std.sys.Fs.rename("$target/$name", if name == "item" { "$target/Item" } else { "$target/Dir" })?
+        }
+        let item = snapshot("$root/target-item")?
+        let dir = snapshot("$root/target-dir")?
+        assert names_in("$root/target-item")? == ["Item", "dir"] && names_in("$root/target-dir")? == ["Dir", "item"]
+
+        // Deleted, then modified.
+        let _ = fork(b.slot, "$root/gone")?
+        std.sys.Fs.remove("$root/gone/item")?
+        let _ = fork(b.slot, "$root/edited")?
+        std.sys.write_text("$root/edited/item", "fork")?
+        for work in ["$root/gone", "$root/edited"] {
+            assert (try splice_fork(b.slot, work, "$root/target-item", true)) == .Err(ForkError.Conflict { paths: ["item"] })
+            assert snapshot("$root/target-item")? == item
+        }
+        // A respelled parent hides everything below it, old and new.
+        let _ = fork(b.slot, "$root/below")?
+        std.sys.write_text("$root/below/dir/leaf", "fork")?
+        std.sys.write_text("$root/below/dir/new", "fork")?
+        assert (try splice_fork(b.slot, "$root/below", "$root/target-dir", true)) ==
+            .Err(ForkError.Conflict { paths: ["dir/leaf", "dir/new"] })
+        assert snapshot("$root/target-dir")? == dir
+    }
+}
+
+test "an undo brings back the spelling that the target used" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-spelling")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$root/src/sub")?
+        std.sys.write_text("$root/src/item", "one")?
+        std.sys.write_text("$root/src/sub/x", "two")?
+        let b = bench(root)?
+        let target = "$root/target"
+        let _ = acquire_checkout(b.spec, "fp", target, "$root/src", 1100)?
+        let ignores_case = std.sys.Fs.exists("$target/ITEM")?
+        std.sys.Fs.rename("$target/item", "$target/Item")?
+        std.sys.Fs.rename("$target/sub", "$target/Sub")?
+        // A second hard link has the same inode, but it is not the entry that `item` finds.
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$target/Item"), std.path.OsPath.from_str("$target/other"))?
+        let held = snapshot(target)?
+        let names = names_in(target)?
+        assert names == ["Item", "Sub", "other"]
+
+        // The fork renames, deletes or edits. An unreadable file at the end stops each splice.
+        for how in ["rename", "delete", "edit"] {
+            let work = "$root/work-$how"
+            let _ = fork(b.slot, work)?
+            if how == "rename" { std.sys.Fs.rename("$work/item", "$work/Item")? }
+            if how == "delete" {
+                std.sys.Fs.remove("$work/item")?
+                std.sys.Fs.remove_tree("$work/sub")?
+            }
+            if how == "edit" {
+                std.sys.write_text("$work/item", "fork")?
+                std.sys.write_text("$work/sub/x", "fork")?
+            }
+            // Changes to existing files run after new ones, so the blocker must be a late change.
+            let blocker = if how == "edit" { "$work/sub/x" } else { "$work/zz" }
+            if how != "edit" { std.sys.write_text(blocker, "unreadable")? }
+            chmod_path(blocker, 0u32)?
+            assert (try splice_fork(b.slot, work, target, false)) is .Err(.Cow { .. })
+            assert snapshot(target)? == held && names_in(target)? == names
+        }
+        // A replaced file keeps the target's spelling when the splice works, too.
+        if ignores_case {
+            let _ = fork(b.slot, "$root/work")?
+            std.sys.write_text("$root/work/item", "fork")?
+            assert splice_fork(b.slot, "$root/work", target, false)?.modified == 1
+            assert names_in(target)? == names && std.sys.Fs.read_text("$target/Item")? == "fork"
+            assert std.sys.Fs.read_text("$target/other")? == "one"
+        }
     }
 }
 

@@ -2,6 +2,8 @@ namespace bcow
 
 priv const LEASE_PREFIX: str = ".bcow-lease."
 priv const DROP_PREFIX: str = ".bcow-trash-"
+// Entries under this name are not proven to be ours yet, so no reaper removes them for it.
+priv const HELD_PREFIX: str = ".bcow-held-"
 priv const MAX_PID: u64 = 2147483647
 
 /// A crash-safe claim on one checkout directory. The claim is the marker file
@@ -214,8 +216,6 @@ priv fn remove_locked_entry(parent: std.os.DirFd, name: str) needs { std.os.Libc
 priv fn trash_entry(parent: std.os.DirFd, leaf: str, expected: Option<std.sys.FileId>) -> bool
     needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno }
 {
-    let (pid, nonce) = std.sys.Fs.temp_seed("bcow-trash")
-    let trash = "$DROP_PREFIX$pid-$nonce"
     match try metadata(parent, leaf) {
         .Ok(here) => { if expected.is_none() || here.file_id() != expected { return false } },
         .Err(e) => {
@@ -223,9 +223,28 @@ priv fn trash_entry(parent: std.os.DirFd, leaf: str, expected: Option<std.sys.Fi
             fail e
         },
     }
-    match try parent.rename_at_bytes(leaf, parent, trash) {
-        .Ok(_) => {},
+    take_entry(parent, leaf, expected)?
+}
+
+// A rename goes by name, so another process can swap the entry after trash_entry checked
+// it. Check again where nobody else looks, and only then move the entry to a trash name.
+// A stranger goes back to `leaf`. It is never removed, and a crash cannot make it trash.
+priv fn take_entry(parent: std.os.DirFd, leaf: str, expected: Option<std.sys.FileId>) -> bool
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno }
+{
+    let (pid, nonce) = std.sys.Fs.temp_seed("bcow-trash")
+    let held = "$HELD_PREFIX$pid-$nonce"
+    let trash = "$DROP_PREFIX$pid-$nonce"
+    let ours = try {
+        parent.rename_at_bytes(leaf, parent, held)?
+        let same = expected.is_some() && metadata(parent, held)?.file_id() == expected
+        if same { parent.rename_at_bytes(held, parent, trash)? } else { put_back(parent, held, leaf)? }
+        same
+    }
+    match ours {
+        .Ok(same) => { if !same { return false } },
         .Err(e) => {
+            // Someone else moved or reaped it first.
             if e.code == std.os.ENOENT { return false }
             fail e
         },
@@ -233,6 +252,13 @@ priv fn trash_entry(parent: std.os.DirFd, leaf: str, expected: Option<std.sys.Fi
     best_effort(try parent.unlink_at(fork_manifest_name(leaf), 0))
     remove_locked_entry(parent, trash)?
     true
+}
+
+// Never replaces an entry. If `leaf` is taken again, this fails with EEXIST and `held` stays.
+priv fn put_back(parent: std.os.DirFd, held: str, leaf: str) needs { std.os.Libc, CowSys } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let _ = CowSys.publish(parent.raw_fd(), c_name(held)?, c_name(leaf)?)?
+    }
 }
 
 // The pid in `<prefix><pid>-<nonce>`, or none for any other name.
@@ -325,6 +351,9 @@ pub fn CheckoutLease.detach(move lease: CheckoutLease) needs { std.os.Libc } fai
 /// Remove the checkout: one atomic rename to a private name, then the removal.
 /// Fails with `NotFound` and removes nothing if this lease no longer holds the path,
 /// even if another checkout with the same path, process and timestamp is there now.
+/// A directory that is swapped in during the call goes back to the path. If the path is
+/// taken again by then, the call fails with `AlreadyExists` and the directory stays
+/// beside it as `.bcow-held-<pid>-<nonce>`.
 pub fn CheckoutLease.release(move lease: CheckoutLease)
     needs { std.os.Libc, CowSys, std.sys.Fs } fails { CowError }
 {

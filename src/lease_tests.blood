@@ -186,6 +186,87 @@ test "an old lease never touches a later checkout at the same path" {
     }
 }
 
+test "an entry swapped in after the identity check is never removed" {
+    provide { std.sys.Host, std.os.Libc, CowSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-swapped")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$root/work")?
+        let lease = lease_checkout("$root/work", 1000)?
+        let parent = directory(root)?
+        defer std.os.DirFd.close_quiet(move parent)
+        let checked = metadata(parent, "work")?.file_id()
+        std.sys.Fs.rename("$root/work", "$root/aside")?
+        // take_entry runs after the check. Each replacement arrives in between.
+        std.sys.Fs.make_dir_all("$root/work/deep")?
+        std.sys.write_text("$root/work/deep/precious", "keep")?
+        std.sys.write_text("$root/${fork_manifest_name("work")}", "its manifest")?
+        let all = names_in(root)?
+        assert !take_entry(parent, "work", checked)? && !take_entry(parent, "work", .None)?
+        assert !trash_entry(parent, "work", checked)?
+        assert std.sys.Fs.read_text("$root/work/deep/precious")? == "keep" && names_in(root)? == all
+        assert (try CheckoutLease.release(lease.clone())) is .Err(CowError.NotFound)
+        std.sys.Fs.remove_tree("$root/work")?
+        std.sys.write_text("$root/work", "a file")?
+        assert !take_entry(parent, "work", checked)? && std.sys.Fs.read_text("$root/work")? == "a file"
+        std.sys.Fs.remove("$root/work")?
+        std.sys.Fs.symlink("aside", "$root/work")?
+        assert !take_entry(parent, "work", checked)? && std.sys.Fs.read_link("$root/work")? == "aside"
+        std.sys.Fs.remove("$root/work")?
+        assert !take_entry(parent, "work", checked)?
+        assert names_in("$root/aside")? == [lease.marker.clone()]
+        // The leased directory itself still goes.
+        std.sys.Fs.rename("$root/aside", "$root/work")?
+        CheckoutLease.release(move lease)?
+        assert names_in(root)?.is_empty()
+    }
+}
+
+test "a held entry never replaces another one and no reaper takes it" {
+    provide { std.sys.Host, std.os.Libc, CowSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-held")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        let held = "$HELD_PREFIX$DEAD_PID-1"
+        std.sys.Fs.make_dir_all("$root/$held")?
+        std.sys.write_text("$root/$held/data", "first")?
+        // Even an empty directory at the path is somebody's.
+        std.sys.Fs.make_dir_all("$root/work")?
+        let parent = directory(root)?
+        defer std.os.DirFd.close_quiet(move parent)
+        let .Err(e) = try put_back(parent, held, "work") else { assert false; return }
+        assert lease_error(e.code) == .AlreadyExists
+        assert reap_dead_leases(root, 10000, 0)? == ReapStats {}
+        assert names_in(root)? == [held.clone(), "work"] && std.sys.Fs.read_text("$root/$held/data")? == "first"
+        std.sys.Fs.remove_tree("$root/work")?
+        put_back(parent, held, "work")?
+        assert names_in(root)? == ["work"] && std.sys.Fs.read_text("$root/work/data")? == "first"
+    }
+}
+
+test "a release that races a swap keeps the replacement" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-swap-race")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        for round in 0..100 {
+            let dir = "$root/r$round"
+            std.sys.Fs.make_dir_all("$dir/work")?
+            std.sys.Fs.make_dir_all("$dir/next")?
+            std.sys.write_text("$dir/next/precious", "keep")?
+            let lease = lease_checkout("$dir/work", 1000)?
+            let sides: Vec<bool> = [true, false]
+            let results = std.tasks.par_map(sides.view_of()) { releases =>
+                if releases { return (try CheckoutLease.release(lease.clone())) is .Ok(_) | .Err(CowError.NotFound) }
+                let _ = try std.sys.Fs.rename("$dir/work", "$dir/aside")
+                (try std.sys.Fs.rename("$dir/next", "$dir/work")).is_ok()
+            }
+            assert results == [true, true]
+            assert std.sys.Fs.read_text("$dir/work/precious")? == "keep"
+        }
+    }
+}
+
 test "renewal to the same timestamp still needs the checkout and its marker" {
     provide { std.sys.Host, std.os.Libc, CowSys } {
         let tmp = std.r#test.TempDir.with_prefix("bcow-same")?
