@@ -163,12 +163,20 @@ priv fn require_lease(root: std.os.DirFd, lease: CheckoutLease) needs { std.os.L
     fail std.os.Errno { code: std.os.ENOENT }
 }
 
-// A checkout with several valid markers is as alive as its best one.
+// A checkout with several valid markers is as alive as its best one. Linux cannot list a
+// directory that another reaper removed while we hold it open. It carries no lease.
 priv fn lease_state(dir: std.os.DirFd, now_ms: u64, max_age_ms: u64) -> LeaseState
     needs { std.os.Libc, CowSys } fails { std.os.Errno }
 {
     let state = LeaseState.Unleased
-    for name in list_dir_names(dir)? {
+    let names = match try list_dir_names(dir) {
+        .Ok(found) => move found,
+        .Err(e) => {
+            if e.code == std.os.ENOENT { return .Unleased }
+            fail e
+        },
+    }
+    for name in names {
         let .Some(claim) = parse_lease_marker(name) else { continue }
         if !holds_marker(dir, name)? { continue }
         if CowSys.pid_alive(claim.pid.to_i32()) == 0 {

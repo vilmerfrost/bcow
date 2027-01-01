@@ -145,6 +145,20 @@ test "concurrent reapers remove each checkout once" {
     }
 }
 
+test "a checkout that vanishes while the reaper holds it open carries no lease" {
+    provide { std.sys.Host, std.os.Libc, CowSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-vanished")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let work = tmp.join("work")?
+        plant_lease(work, DEAD_PID, 1)?
+        let open = directory(work)?
+        defer std.os.DirFd.close_quiet(move open)
+        assert lease_state(open, 10000, 0)? == .Dead
+        std.sys.Fs.remove_tree(work)?
+        assert lease_state(open, 10000, 0)? == .Unleased
+    }
+}
+
 test "an old lease never touches a later checkout at the same path" {
     provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcow-stale")?

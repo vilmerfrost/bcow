@@ -303,6 +303,8 @@ let swept = bcow.reap_dead_leases("work", now_ms, 3600000)?
   `std.u64.MAX` to ignore age. It also removes `.bcow-acq-*` and `.bcow-trash-*`
   directories of dead processes. Files and links with such names stay, and so do
   directories without a valid lease. It skips `.bcow-held-*` and does not count them.
+  Several reapers can run at once. A checkout that another one removes first is not
+  counted and is not an error.
 - The marker holds the inode of its directory and the `lease_id`. A copy of a leased
   checkout is therefore not leased, and pool slots and cache clones leave markers out.
 - Process ids mean something only inside one PID namespace. Do not run the reaper
