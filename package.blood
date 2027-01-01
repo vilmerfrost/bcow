@@ -1,7 +1,7 @@
 Package {
     name: "bcow"
     version: "0.3.0"
-    // Blood 0.0.28. A toolchain pin belongs to the consuming workspace.
+    toolchain: "0.0.30"
     caps: [.Fs, .Scheduler]
     test_caps: [.Fs, .Env, .Stdio, .Scheduler, .Clock]
     ffi: Ffi {

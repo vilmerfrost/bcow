@@ -1,6 +1,6 @@
 # bcow 0.3.0
 
-A Blood 0.0.28 library for independent file and directory copies on macOS and Linux.
+A Blood 0.0.30 library for independent file and directory copies on macOS and Linux.
 Blood handles traversal, permissions, fallback, accounting and cleanup. A C11 shim
 calls the native clone and no-replace rename operations.
 
@@ -203,7 +203,7 @@ timestamps and keep package `caps: [.Fs, .Scheduler]` unchanged (no `.Clock`,
 
 ## Verify
 
-Run these commands from the package root with Blood 0.0.28 and a C11 compiler.
+Run these commands from the package root with Blood 0.0.30 and a C11 compiler.
 
 ```sh
 cc -std=c11 -Wall -Wextra -Wpedantic -Werror -fsyntax-only src/cow_shim.c

@@ -6,7 +6,7 @@ Before editing Blood or FFI code, run `blood guide`, `blood guide ffi`,
 `blood guide std`, `blood guide packages` and `blood guide list`. Inspect the
 affected symbols with `blood show` and check `blood map --hotspots`.
 
-Use Blood 0.0.28 for all logic and tests. Restrict C11 to missing syscall
+Use Blood 0.0.30 for all logic and tests. Restrict C11 to missing syscall
 bindings. Keep each function at or below 450 lines. Supply `std.sys.Host`
 only in test blocks in this library. Keep the public effect rows explicit.
 
