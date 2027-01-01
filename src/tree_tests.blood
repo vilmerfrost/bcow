@@ -1,0 +1,300 @@
+namespace bcow
+
+priv fn names_in(path: str) -> Vec<str> needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = directory(path)?
+    defer std.os.DirFd.close_quiet(move dir)
+    list_dir_names(dir)?
+}
+
+test "a tree with links clones the same way on both platforms" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-links")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = tmp.join("src")?
+        std.sys.Fs.make_dir_all("$src/deep/er")?
+        std.sys.write_text("$src/file", "abc")?
+        std.sys.write_text("$src/deep/er/leaf", "xyz")?
+        std.sys.Fs.symlink("file", "$src/link")?
+        std.sys.Fs.symlink("/nowhere/at/all", "$src/deep/er/dangling")?
+
+        // The default leaves links out everywhere, and says so in the counts.
+        let plain = tmp.join("plain")?
+        let .Walked(stats) = clone_dir_fast(src, plain, true)? else { assert false; return }
+        assert stats.skipped == 2 && stats.symlinks_preserved == 0
+        assert stats.files_cloned_cow + stats.files_copied_fallback == 2
+        assert names_in(plain)? == ["deep", "file"]
+        assert names_in("$plain/deep/er")? == ["leaf"]
+
+        // Preserve keeps the same link text everywhere, by whichever path.
+        let kept = tmp.join("kept")?
+        let mode = clone_dir_with(src, kept, .Preserve, true)?
+        if std.os.target() is .MacOs { assert mode is .Native }
+        else {
+            let .Walked(linked) = mode else { assert false; return }
+            assert linked.symlinks_preserved == 2 && linked.skipped == 0
+        }
+        assert std.sys.Fs.read_link("$kept/link")? == "file"
+        assert std.sys.Fs.read_link("$kept/deep/er/dangling")? == "/nowhere/at/all"
+        assert std.sys.Fs.read_text("$kept/deep/er/leaf")? == "xyz"
+
+        // The walker itself gives the same answer on macOS too.
+        let walked = tmp.join("walked")?
+        let from = directory(src)?
+        defer std.os.DirFd.close_quiet(move from)
+        let parent = directory(tmp.path())?
+        defer std.os.DirFd.close_quiet(move parent)
+        let plan = WalkPlan { skip_names: Set.new<str>(), allow_fallback: true, links: .Preserve }
+        let counted = walk_tree(from, parent, "walked", plan, { _, _ => true })?
+        assert counted.symlinks_preserved == 2
+        assert std.sys.Fs.read_link("$walked/link")? == std.sys.Fs.read_link("$kept/link")?
+        assert std.sys.Fs.read_link("$walked/deep/er/dangling")? == "/nowhere/at/all"
+    }
+}
+
+test "a clone that fails in the middle leaves nothing behind" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-partial")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = tmp.join("src")?
+        std.sys.Fs.make_dir_all("$src/a-readonly/inner")?
+        std.sys.Fs.make_dir_all("$src/z-last")?
+        std.sys.write_text("$src/top", "1")?
+        std.sys.write_text("$src/a-readonly/inner/done", "2")?
+        std.sys.write_text("$src/z-last/secret", "3")?
+        chmod_path("$src/a-readonly/inner", 365u32)?
+        chmod_path("$src/a-readonly", 365u32)?
+        chmod_path("$src/z-last/secret", 0u32)?
+        let refused = CowError.Io { code: std.os.EACCES }
+        assert (try clone_tree(src, tmp.join("one")?, [], true)) == .Err(refused)
+        assert (try clone_tree_where(src, tmp.join("two")?, true) { _, _ => true }) == .Err(refused)
+        assert names_in(tmp.path())? == ["src"]
+
+        // Leaving the unreadable file out is enough to succeed.
+        let ok = clone_tree(src, tmp.join("three")?, ["secret"], true)?
+        assert ok.skipped == 1 && ok.dirs_created == 4
+        // A destination that was there before the call is never cleaned up.
+        assert (try clone_tree(src, tmp.join("three")?, [], true)) is .Err(CowError.AlreadyExists)
+        assert std.sys.Fs.read_text("${tmp.path()}/three/a-readonly/inner/done")? == "2"
+
+        // The caller still sees read-only directories. Make them removable for TempDir.
+        for root in ["src", "three"] {
+            chmod_path("${tmp.path()}/$root/a-readonly", 448u32)?
+            chmod_path("${tmp.path()}/$root/a-readonly/inner", 448u32)?
+        }
+    }
+}
+
+test "a link anywhere in a path reports Symlink" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-alias")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = tmp.join("src")?
+        let link = tmp.join("link")?
+        let out = tmp.join("out")?
+        std.sys.Fs.make_dir_all("$src/sub")?
+        std.sys.write_text("$src/file", "abc")?
+        std.sys.Fs.symlink(src, link)?
+        assert (try clone_file("$link/file", out, true)) is .Err(CowError.Symlink)
+        assert (try clone_file("$src/file", "$link/new", true)) is .Err(CowError.Symlink)
+        assert (try clone_tree(link, out, [], true)) is .Err(CowError.Symlink)
+        assert (try clone_tree("$link/sub", out, [], true)) is .Err(CowError.Symlink)
+        assert (try clone_dir_fast(src, "$link/new", true)) is .Err(CowError.Symlink)
+        assert (try clone_cache_isolated("$link/sub", out)) is .Err(CowError.Symlink)
+        // A regular file in the middle of a path is not a link.
+        assert (try clone_file("$src/file/x", out, true)) is .Err(CowError.InvalidPath)
+        if std.os.target() is .MacOs {
+            assert (try clone_file("/tmp/bcow-no-such-file", out, true)) is .Err(CowError.Symlink)
+        }
+        assert !std.sys.Fs.exists(out)?
+    }
+}
+
+test "clone_tree_where asks once per entry and never enters a refused directory" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-where")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = tmp.join("src")?
+        std.sys.Fs.make_dir_all("$src/app/cache")?
+        std.sys.Fs.make_dir_all("$src/secrets")?
+        std.sys.write_text("$src/app/main", "code")?
+        std.sys.write_text("$src/app/.env", "token")?
+        std.sys.write_text("$src/app/cache/blob", "junk")?
+        std.sys.write_text("$src/secrets/key", "private")?
+        std.sys.Fs.symlink("main", "$src/app/link")?
+        // An unreadable directory proves that a refused one is never opened.
+        chmod_path("$src/secrets", 0u32)?
+        let asked = Vec.new<str>()
+        let stats = clone_tree_where(src, tmp.join("dst")?, true) { rel, is_dir =>
+            asked.push("$rel ${if is_dir { "dir" } else { "file" }}")
+            rel != "secrets" && !rel.ends_with(".env") && !(is_dir && rel.ends_with("cache"))
+        }?
+        let secrets = directory(src)?
+        defer std.os.DirFd.close_quiet(move secrets)
+        let _ = CowSys.chmod_at(secrets.raw_fd(), c"secrets", 448u32)?
+        assert asked == ["app dir", "app/.env file", "app/main file", "app/cache dir", "secrets dir"]
+        assert stats.files_cloned_cow + stats.files_copied_fallback == 1
+        assert stats.dirs_created == 2 && stats.skipped == 4
+        assert names_in("${tmp.path()}/dst")? == ["app"]
+        assert names_in("${tmp.path()}/dst/app")? == ["main"]
+    }
+}
+
+test "one racer publishes and every other racer gets AlreadyExists" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-publish")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let parent = directory(tmp.path())?
+        defer std.os.DirFd.close_quiet(move parent)
+        let racers = Vec.new<u64>()
+        for i in 0..8 { racers.push(i) }
+        // 0: fresh destination. 1: everyone saw the same empty directory there.
+        // 2: fresh, on a filesystem without a no-replace rename.
+        for kind in 0..3 {
+            for round in 0..20 {
+                let leaf = "dest-$kind-$round"
+                if kind == 1 { std.sys.Fs.make_dir_all(tmp.join(leaf)?)? }
+                // Empty stages are the hard case: a plain rename would replace each other's result.
+                for i in racers { parent.mkdir_at_bytes("stage-$i", 448u32)? }
+                let ids = Vec.new<Option<std.sys.FileId>>()
+                for i in racers { ids.push(metadata(parent, "stage-$i")?.file_id()) }
+                let pins = std.tasks.par_map(racers.view_of()) { i =>
+                    try {
+                        let pin = check_dest_available(parent, leaf)?
+                        defer close_pin(move pin)
+                        // Wait until every racer has looked, or for a while if workers are few.
+                        parent.mkdir_at_bytes("looked-$i", 448u32) catch { std.os.Errno { code } => fail classify(code) }
+                        let spins = 0u64
+                        while spins < 2000 {
+                            let all_looked = true
+                            for k in 0..8 { if (try metadata(parent, "looked-$k")).is_err() { all_looked = false } }
+                            if all_looked { break }
+                            spins = spins + 1
+                        }
+                        if kind == 2 {
+                            publish_over_placeholder(parent, "stage-$i", leaf) catch {
+                                std.os.Errno { code } => fail if code == std.os.EAGAIN { CowError.AlreadyExists } else { classify(code) }
+                            }
+                        } else {
+                            publish_staged_dir(parent, "stage-$i", leaf, pin)?
+                        }
+                    }
+                }
+                let winner: Option<u64> = .None
+                let at = 0u64
+                for result in pins {
+                    match result {
+                        .Ok(_) => {
+                            assert winner.is_none()
+                            winner = .Some(at)
+                        },
+                        .Err(e) => assert e == CowError.AlreadyExists,
+                    }
+                    at = at + 1
+                }
+                let .Some(won) = winner else { assert false; return }
+                assert metadata(parent, leaf)?.file_id() == ids[won]
+                for i in racers {
+                    parent.unlink_at("looked-$i", std.os.AT_REMOVEDIR)?
+                    if i != won { parent.unlink_at("stage-$i", std.os.AT_REMOVEDIR)? }
+                }
+            }
+        }
+    }
+}
+
+test "late arrivals never replace an empty tree that was just published" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-late")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = tmp.join("src")?
+        std.sys.Fs.make_dir_all(src)?
+        let racers = Vec.new<u64>()
+        for i in 0..8 { racers.push(i) }
+        for round in 0..20 {
+            let dest = tmp.join("d$round")?
+            if round % 2 == 1 { std.sys.Fs.make_dir_all(dest)? }
+            // No barrier: some racers look only after the winner is done.
+            let results = std.tasks.par_map(racers.view_of()) { _ => try clone_cache_isolated(src, dest) }
+            let wins = 0u64
+            for result in results {
+                match result {
+                    .Ok(_) => { wins = wins + 1 },
+                    .Err(e) => assert e == CowError.AlreadyExists,
+                }
+            }
+            assert wins == 1
+            assert (try clone_cache_isolated(src, dest)) is .Err(CowError.AlreadyExists)
+            // Once its owner has used and emptied it, it is an ordinary empty directory.
+            std.sys.write_text("$dest/x", "x")?
+            std.sys.Fs.remove("$dest/x")?
+            let _ = clone_cache_isolated(src, dest)?
+        }
+    }
+}
+
+test "racing checkouts of one destination give one winner and no debris" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-one-winner")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = tmp.join("src")?
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.write_text("$src/value", "v")?
+        let spec = PoolSpec { pool_root: tmp.join("pool")?, cache_key: "race", max_entries: 2, ttl_ms: 60000 }
+        let slot = seed_slot(spec, src, "fp", 1000)?
+        let out = tmp.join("out")?
+        std.sys.Fs.make_dir_all(out)?
+        let racers = Vec.new<u64>()
+        for i in 0..12 { racers.push(i) }
+        for round in 0..10 {
+            let dest = "$out/d$round"
+            if round % 2 == 1 { std.sys.Fs.make_dir_all(dest)? }
+            let results = std.tasks.par_map(racers.view_of()) { i =>
+                match i % 3 {
+                    0 => try acquire_checkout(spec, "fp", dest, src, 1100),
+                    1 => try clone_cache_isolated(src, dest),
+                    _ => try fork(slot, dest),
+                }
+            }
+            let wins = 0u64
+            for result in results {
+                match result {
+                    .Ok(got) => {
+                        assert got.isolated && got.files_cloned == 1
+                        wins = wins + 1
+                    },
+                    .Err(e) => assert e == CowError.AlreadyExists,
+                }
+            }
+            assert wins == 1
+            assert std.sys.Fs.read_text("$dest/value")? == "v"
+        }
+        for name in names_in(out)? { assert name.starts_with("d") || name.starts_with(FORK_PREFIX) }
+    }
+}
+
+test "the typed clone method agrees with the text and explains a byte copy" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-method")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = tmp.join("src")?
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.write_text("$src/value", "v")?
+        let got = clone_cache_isolated(src, tmp.join("out")?)?
+        assert got.cow_method == got.method.label()
+        if probe_cow_support(tmp.path()) {
+            assert got.method == if std.os.target() is .MacOs { CowMethod.Clonefile } else { CowMethod.Ficlone }
+            assert got.fallback_errno.is_none()
+        } else {
+            assert got.method == CowMethod.ByteCopy
+            let .Some(code) = got.fallback_errno else { assert false; return }
+            assert unsupported(code)
+        }
+        assert std.json.decode<AcquireReceipt>(std.json.encode(got))? == got
+        if std.os.target() is .MacOs {
+            // The system volume cannot be cloned from, so the receipt must name EXDEV.
+            let far = clone_cache_isolated("/usr/share/dict", tmp.join("far")?)?
+            assert far.method == CowMethod.ByteCopy && far.cow_method == "copy"
+            assert far.fallback_errno == .Some(std.os.EXDEV)
+        }
+    }
+}

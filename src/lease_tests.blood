@@ -1,0 +1,141 @@
+namespace bcow
+
+// No system hands out a pid this high.
+priv const DEAD_PID: u64 = 2147483646
+
+priv fn plant_lease(path: str, pid: u64, epoch_ms: u64) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$path/sub")?
+    std.sys.write_text("$path/sub/data", "x")?
+    let dir = directory(path)?
+    defer std.os.DirFd.close_quiet(move dir)
+    write_marker(dir, lease_marker(pid, epoch_ms))?
+}
+
+test "lease markers parse in one spelling only" {
+    assert parse_lease_marker(".bcow-lease.12.345") == .Some(LeaseClaim { pid: 12, epoch_ms: 345 })
+    for bad in ["", ".bcow-lease.", ".bcow-lease.12", ".bcow-lease.0.5", ".bcow-lease.012.5", ".bcow-lease.1.2.3",
+        ".bcow-lease.+1.2", ".bcow-lease.2147483648.1", ".bcow-lease.-1.2", "sub/.bcow-lease.1.2", "bcow-lease.1.2"] {
+        assert parse_lease_marker(bad).is_none()
+    }
+    assert leftover_pid(".bcow-trash-7-9") == .Some(7)
+    assert leftover_pid(".bcow-acq-7-9") == .Some(7)
+    for bad in [".bcow-trash-7", ".bcow-trash-x-9", ".bcow-trash-7-9-1", ".bcow-trash-0-1", ".stage-7-9", "trash"] {
+        assert leftover_pid(bad).is_none()
+    }
+}
+
+test "a leased checkout appears with its marker and goes with release" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-lease")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = tmp.join("src")?
+        std.sys.Fs.make_dir_all("$src/locked/inner")?
+        std.sys.write_text("$src/locked/inner/file", "v")?
+        let spec = PoolSpec { pool_root: tmp.join("pool")?, cache_key: "k", max_entries: 2, ttl_ms: 60000 }
+        let _ = seed_slot(spec, src, "fp", 1000)?
+        let out = tmp.join("out")?
+        std.sys.Fs.make_dir_all(out)?
+        // Once from the pool and once from the fallback source.
+        for print in ["fp", "other"] {
+            let dest = "$out/work"
+            let got = acquire_leased_checkout(spec, print, dest, src, 1100)?
+            assert got.receipt.hit_pool == (print == "fp") && got.receipt.files_cloned == 1
+            assert got.lease.epoch_ms == 1100 && got.lease.marker == ".bcow-lease.${got.lease.pid}.1100"
+            assert names_in(dest)? == [got.lease.marker.clone(), "locked"]
+            assert (try lease_checkout(dest, 1200)) is .Err(CowError.AlreadyExists)
+            assert reap_dead_leases(out, 1200, 60000)? == ReapStats { live: 1 }
+            // Removal copes with directories that their owner locked.
+            let inner = directory("$dest/locked")?
+            defer std.os.DirFd.close_quiet(move inner)
+            let _ = CowSys.chmod_at(inner.raw_fd(), c"inner", 0u32)?
+            std.os.fchmod(inner.raw_fd(), 365u32)?
+            let copy = got.lease.clone()
+            CheckoutLease.release(move got.lease)?
+            assert names_in(out)?.is_empty()
+            assert (try CheckoutLease.release(move copy)) is .Err(CowError.NotFound)
+        }
+    }
+}
+
+test "renew moves the epoch and detach keeps the checkout" {
+    provide { std.sys.Host, std.os.Libc, CowSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-renew")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let work = tmp.join("work")?
+        std.sys.Fs.make_dir_all(work)?
+        let lease = lease_checkout(work, 1000)?
+        CheckoutLease.renew(mut lease, 5000)?
+        assert names_in(work)? == [lease.marker.clone()] && lease.epoch_ms == 5000
+        // Expired by its first epoch, alive by its second.
+        assert reap_dead_leases(tmp.path(), 5500, 1000)? == ReapStats { live: 1 }
+        CheckoutLease.detach(move lease)?
+        assert names_in(work)?.is_empty()
+        assert reap_dead_leases(tmp.path(), 999999, 0)? == ReapStats {}
+        assert std.sys.Fs.exists(work)?
+        // A lease whose marker vanished cannot remove the directory.
+        let lost = lease_checkout(work, 7000)?
+        std.sys.Fs.remove("$work/${lost.marker}")?
+        assert (try CheckoutLease.renew(mut lost, 8000)) is .Err(CowError.NotFound)
+        assert (try CheckoutLease.release(move lost)) is .Err(CowError.NotFound)
+        assert std.sys.Fs.exists(work)?
+    }
+}
+
+test "the reaper removes dead and expired checkouts and nothing else" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-reap")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        plant_lease("$root/dead", DEAD_PID, 9000)?
+        plant_lease("$root/expired", own_pid(), 1000)?
+        plant_lease("$root/alive", own_pid(), 9000)?
+        // A plain copy of a leased checkout carries a marker with a foreign inode.
+        let _ = clone_tree("$root/dead", "$root/copy", [], true)?
+        assert std.sys.Fs.exists("$root/copy/${lease_marker(DEAD_PID, 9000)}")?
+        std.sys.Fs.make_dir_all("$root/project/src")?
+        std.sys.Fs.make_dir_all("$root/forged")?
+        std.sys.write_text("$root/forged/${lease_marker(DEAD_PID, 1)}", "")?
+        std.sys.write_text("$root/plain-file", "keep")?
+        std.sys.Fs.symlink("dead", "$root/alias")?
+        std.sys.Fs.make_dir_all("$root/.bcow-trash-$DEAD_PID-1/x")?
+        std.sys.Fs.make_dir_all("$root/.bcow-acq-$DEAD_PID-2/x")?
+        std.sys.Fs.make_dir_all("$root/.bcow-acq-${own_pid()}-3/x")?
+
+        let stats = reap_dead_leases(root, 10000, 5000)?
+        assert stats == ReapStats { live: 1, dead: 1, expired: 1, leftovers: 2 }
+        assert names_in(root)? == [".bcow-acq-${own_pid()}-3", "alias", "alive", "copy", "forged", "plain-file", "project"]
+        assert std.sys.Fs.read_text("$root/copy/sub/data")? == "x"
+        // Age does not matter at the maximum.
+        assert reap_dead_leases(root, std.u64.MAX, std.u64.MAX)? == ReapStats { live: 1 }
+    }
+}
+
+test "a pool slot and its clones never inherit a lease" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-inherit")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = tmp.join("src")?
+        plant_lease(src, DEAD_PID, 1)?
+        let spec = PoolSpec { pool_root: tmp.join("pool")?, cache_key: "k", max_entries: 2, ttl_ms: 60000 }
+        let slot = seed_slot(spec, src, "fp", 1000)?
+        assert names_in("${slot.path}/tree")? == ["sub"]
+        let _ = clone_cache_isolated(src, tmp.join("cache")?)?
+        assert names_in("${tmp.path()}/cache")? == ["sub"]
+    }
+}
+
+test "concurrent reapers remove each checkout once" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-reapers")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        for i in 0..12 { plant_lease("$root/w$i", DEAD_PID, i)? }
+        let workers = Vec.new<u64>()
+        for i in 0..6 { workers.push(i) }
+        let passes = std.tasks.par_map(workers.view_of()) { _ => try reap_dead_leases(root, 100, 1000) }
+        let dead = 0u64
+        for pass in passes { dead = dead + pass?.dead }
+        assert dead == 12
+        assert names_in(root)?.is_empty()
+    }
+}

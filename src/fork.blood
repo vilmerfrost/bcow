@@ -1,0 +1,389 @@
+namespace bcow
+
+priv const FORK_PREFIX: str = ".bcow-fork."
+priv const FORK_SCHEMA_VERSION: u64 = 1
+priv const MAX_MANIFEST_BYTES: u64 = 268435456
+priv const COMPARE_CHUNK: u64 = 65536
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum EntryKind { File, Dir, Symlink }
+
+/// One changed path. Metadata describes the fork for added and modified entries
+/// and the base slot for deleted ones.
+@derive(Eq, Show, std.Json)
+pub struct ForkEntry {
+    /// Slash-separated and relative to the fork root. `.` is the root itself.
+    pub path: str,
+    pub kind: EntryKind,
+    pub size: u64,
+    /// Permission bits, `0o777` at most.
+    pub mode: u32,
+    pub modified_ns: i64,
+    /// False when a modified entry changed only its permission bits.
+    pub content_changed: bool,
+}
+
+/// The exact difference between a base slot and a fork. Each list puts parents
+/// before their children. A path that changed kind is in both `deleted` and `added`.
+@derive(Eq, Show, std.Json)
+pub struct ForkDelta {
+    pub slot_id: str,
+    pub added: Vec<ForkEntry>,
+    pub modified: Vec<ForkEntry>,
+    pub deleted: Vec<ForkEntry>,
+    /// Sockets, pipes, devices and names outside UTF-8. `splice_fork` refuses a fork that has any.
+    pub unsupported: u64,
+}
+
+pub fn ForkDelta.is_empty(delta: ForkDelta) -> bool {
+    delta.added.is_empty() && delta.modified.is_empty() && delta.deleted.is_empty() && delta.unsupported == 0
+}
+
+// A file whose inode, size and both times still match this row was not written
+// since the fork. The inode is part of it, because renaming a directory moves
+// old files to new paths without touching their times.
+@derive(Copy, Eq, Show, std.Json)
+priv struct ForkRow { inode: u64, inode_hi: u64, size: u64, modified_ns: i64, changed_ns: i64 }
+
+@derive(Eq, Show, std.Json)
+priv struct NamedRow { path: str, row: ForkRow }
+
+// Lives beside the fork as `.bcow-fork.<hash of its name>`. It marks the directory
+// as a fork for discard_fork and spares diff_fork the unchanged files.
+@derive(Eq, Show, std.Json)
+priv struct ForkManifest {
+    schema_version: u64,
+    slot_id: str,
+    root_inode: u64,
+    root_inode_hi: u64,
+    files: Vec<NamedRow>,
+}
+
+priv fn fork_manifest_name(leaf: str) -> str {
+    let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(leaf).view_of()))
+    "$FORK_PREFIX${digest[0..32]}"
+}
+
+priv fn fork_row(st: std.sys.Stat) -> ForkRow {
+    ForkRow { inode: st.inode, inode_hi: st.inode_hi, size: st.len, modified_ns: st.modified.ns, changed_ns: st.changed.ns }
+}
+
+// The filesystem's own clock. Its ticks can be several milliseconds wide.
+priv fn filesystem_now(dir: std.os.DirFd) -> i64 needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno } {
+    let name = fresh_name()
+    let fd = create(dir, name)?
+    defer std.os.close_quiet(move fd)
+    defer { let _ = try dir.unlink_at(name, 0) }
+    std.sys.stat_meta(fd.fstat()?).changed.ns
+}
+
+// Scan a private stage before anyone else can write to it. A file that changed
+// in the current clock tick gets no row: a later write could keep the same time.
+priv fn scan_fork(parent: std.os.DirFd, stage_name: str, slot_id: str) -> ForkManifest
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno }
+{
+    let root = parent.open_dir_at_nofollow(stage_name)?
+    defer std.os.DirFd.close_quiet(move root)
+    let tick = filesystem_now(parent)?
+    let files = Vec.new<NamedRow>()
+    scan_rows(root, "", tick, mut files)?
+    let st = metadata(root, ".")?
+    ForkManifest { schema_version: FORK_SCHEMA_VERSION, slot_id: slot_id.clone(), root_inode: st.inode,
+        root_inode_hi: st.inode_hi, files: move files }
+}
+
+priv fn scan_rows(dir: std.os.DirFd, prefix: str, tick: i64, mut out: Vec<NamedRow>)
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    for name in list_dir_names(dir)? {
+        let st = metadata(dir, name)?
+        let path = child_path(prefix, name)
+        if st.kind == .Dir {
+            let child = dir.open_dir_at_nofollow(name)?
+            defer std.os.DirFd.close_quiet(move child)
+            scan_rows(child, path, tick, mut out)?
+        } else if st.kind == .File && st.changed.ns < tick {
+            out.push(NamedRow { path, row: fork_row(st) })
+        }
+    }
+}
+
+priv fn write_fork_manifest(parent: std.os.DirFd, leaf: str, manifest: ForkManifest)
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno }
+{
+    let temp = fresh_name()
+    let fd = create(parent, temp)?
+    errdefer { let _ = try parent.unlink_at(temp, 0) }
+    {
+        defer std.os.close(move fd)?
+        std.os.write_all(fd, std.bytes.of_str(std.json.encode(manifest)))?
+    }
+    parent.rename_at_bytes(temp, parent, fork_manifest_name(leaf))?
+}
+
+// The manifest that fork wrote for exactly this directory, if there is one.
+priv fn read_fork_manifest(parent: std.os.DirFd, leaf: str, root: std.sys.Stat) -> Option<ForkManifest>
+    needs { std.os.Libc }
+{
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let .Ok(fd) = try parent.open_at_bytes(fork_manifest_name(leaf), flags, 0u32) else { return .None }
+    defer std.os.close_quiet(move fd)
+    let .Ok(st) = try fd.fstat() else { return .None }
+    if std.sys.stat_meta(st).kind != .File { return .None }
+    let .Ok(bytes) = try read_fd_bounded(fd, MAX_MANIFEST_BYTES) else { return .None }
+    let .Ok(text) = try bytes.to_str() else { return .None }
+    let .Ok(found) = try std.json.decode<ForkManifest>(text) else { return .None }
+    if found.schema_version != FORK_SCHEMA_VERSION || found.root_inode != root.inode ||
+        found.root_inode_hi != root.inode_hi { return .None }
+    .Some(move found)
+}
+
+priv struct SlotRef { spec: PoolSpec, info: ValidSlot }
+
+// Check the caller's PoolSlot against the manifest on disk. Age does not matter
+// here: the caller holds this slot already.
+priv fn resolve_slot(slot: PoolSlot) -> SlotRef needs { std.os.Libc } fails { CowError } {
+    validate_dir_path(slot.path)?
+    validate_segment(slot.slot_id)?
+    validate_segment(slot.cache_key)?
+    let (key, root) = try {
+        let at = split_path(slot.path)?
+        if at.leaf != slot.slot_id { fail std.os.Errno { code: std.os.EINVAL } }
+        let key = split_path(at.parent)?
+        if key.leaf != slot.cache_key { fail std.os.Errno { code: std.os.EINVAL } }
+        (at.parent.clone(), if key.parent.is_empty() { "." } else { key.parent.clone() })
+    } catch { std.os.Errno { code } => fail classify(code) }
+    let spec = PoolSpec { pool_root: root, cache_key: slot.cache_key.clone(), max_entries: 0, ttl_ms: std.u64.MAX }
+    let key_dir = try { directory(key)? } catch { std.os.Errno { code } => fail classify(code) }
+    defer std.os.DirFd.close_quiet(move key_dir)
+    match inspect_slot_entry(key_dir, slot.slot_id, spec, slot.created_ms) {
+        .Valid(info) => {
+            if info.fingerprint != slot.fingerprint || info.created_ms != slot.created_ms { fail .InvalidPath }
+            SlotRef { spec, info }
+        },
+        .Missing => fail .NotFound,
+        .Expired(_) | .Broken => fail .InvalidPath,
+    }
+}
+
+/// Create an isolated copy-on-write workspace from an immutable pool slot. `dest`
+/// follows the `acquire_checkout` rules: it must be absent or an empty directory, and
+/// of several racing callers one wins. A slot that is gone fails with `NotFound`.
+/// The fork manifest `.bcow-fork.<hash>` appears beside `dest`.
+pub fn fork(base_slot: PoolSlot, dest: str) -> AcquireReceipt
+    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
+{
+    let slot = resolve_slot(base_slot)?
+    validate_dir_path(dest)?
+    let parts = try { split_path(dest)? } catch { std.os.Errno { code } => fail classify(code) }
+    let parent = try { directory(parts.parent)? } catch { std.os.Errno { code } => fail classify(code) }
+    defer std.os.DirFd.close_quiet(move parent)
+    try {
+        let home = directory(base_slot.path)?
+        defer std.os.DirFd.close_quiet(move home)
+        check_outside(home, parent)?
+    } catch { std.os.Errno { code } => fail classify(code) }
+    let empty = check_dest_available(parent, parts.leaf)?
+    defer close_pin(move empty)
+    let manifest: Option<ForkManifest> = .None
+    let made = acquire_from_slot(slot.spec, slot.info, dest, parent, parts, empty, "", base_slot.created_ms) { stage =>
+        match try scan_fork(parent, stage, base_slot.slot_id) {
+            .Ok(found) => {
+                manifest = .Some(move found)
+                .None
+            },
+            .Err(e) => .Some(classify(e.code)),
+        }
+    }?
+    let .Some(receipt) = made else { fail .NotFound }
+    let .Some(found) = manifest else { fail .NotFound }
+    try { write_fork_manifest(parent, parts.leaf, found)? }
+    catch {
+        std.os.Errno { code } => {
+            best_effort(try trash_entry(parent, parts.leaf))
+            fail classify(code)
+        },
+    }
+    receipt
+}
+
+// Read until the buffer is full or the file ends.
+priv fn read_full(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let at = 0u64
+    while at < buf.len() {
+        let n = fd.read(mut buf.slice_mut(at, buf.len()))?
+        if n == 0 { break }
+        at = at + n
+    }
+    at
+}
+
+priv fn same_content(a: std.os.DirFd, b: std.os.DirFd, name: str) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let left = a.open_at_bytes(name, flags, 0u32)?
+    defer std.os.close_quiet(move left)
+    let right = b.open_at_bytes(name, flags, 0u32)?
+    defer std.os.close_quiet(move right)
+    let x = std.bytes.Bytes.zeroed(COMPARE_CHUNK)
+    let y = std.bytes.Bytes.zeroed(COMPARE_CHUNK)
+    while true {
+        let n = read_full(left, mut x)?
+        if n != read_full(right, mut y)? || x.view_range(0, n) != y.view_range(0, n) { return false }
+        if n < COMPARE_CHUNK { break }
+    }
+    true
+}
+
+priv fn permissions(st: std.sys.Stat) -> u32 { st.mode.to_u32() & 511u32 }
+
+priv fn entry_of(path: str, kind: EntryKind, st: std.sys.Stat, content_changed: bool) -> ForkEntry {
+    ForkEntry { path: path.clone(), kind, size: st.len, mode: permissions(st), modified_ns: st.modified.ns, content_changed }
+}
+
+// The kind that a delta can carry, or none for entries that it cannot.
+priv fn known_kind(dir: std.os.DirFd, name: str, st: std.sys.Stat) -> Option<EntryKind> needs { std.os.Libc } {
+    match st.kind {
+        .File => .Some(.File),
+        .Dir => .Some(.Dir),
+        .Symlink => if (try link_text(dir, name)).is_ok() { .Some(.Symlink) } else { .None },
+        .Other => .None,
+    }
+}
+
+// Sorted names. Names that a str path cannot hold are counted, not dropped in silence.
+priv fn checked_names(dir: std.os.DirFd, mut unsupported: u64) -> Vec<str> needs { std.os.Libc } fails { std.os.Errno } {
+    let names = Vec.new<str>()
+    for entry in raw_entries(dir)? {
+        if (try std.text.from_utf8_slice(entry.name)) is .Ok(name) { names.push(name.clone()) }
+        else { unsupported = unsupported + 1 }
+    }
+    names.sort()
+    names
+}
+
+priv fn collect_tree(dir: std.os.DirFd, name: str, path: str, mut out: Vec<ForkEntry>, mut unsupported: u64)
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let st = metadata(dir, name)?
+    let .Some(kind) = known_kind(dir, name, st) else {
+        unsupported = unsupported + 1
+        return
+    }
+    out.push(entry_of(path, kind, st, true))
+    if kind is .Dir {
+        let child = dir.open_dir_at_nofollow(name)?
+        defer std.os.DirFd.close_quiet(move child)
+        for leaf in checked_names(child, mut unsupported)? {
+            collect_tree(child, leaf, "$path/$leaf", mut out, mut unsupported)?
+        }
+    }
+}
+
+priv fn diff_entry(base: std.os.DirFd, work: std.os.DirFd, name: str, path: str,
+    rows: Map<str, ForkRow>, mut delta: ForkDelta)
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let old = metadata(base, name)?
+    let now = metadata(work, name)?
+    if old.kind == .Dir && now.kind == .Dir {
+        if permissions(old) != permissions(now) { delta.modified.push(entry_of(path, .Dir, now, false)) }
+        let old_dir = base.open_dir_at_nofollow(name)?
+        defer std.os.DirFd.close_quiet(move old_dir)
+        let now_dir = work.open_dir_at_nofollow(name)?
+        defer std.os.DirFd.close_quiet(move now_dir)
+        diff_dirs(old_dir, now_dir, path, rows, mut delta)?
+        return
+    }
+    if old.kind == .File && now.kind == .File {
+        let changed = old.len != now.len || !(rows.lookup(path) == .Some(fork_row(now)) || equal_or_unreadable(base, work, name, old, now)?)
+        if changed || permissions(old) != permissions(now) { delta.modified.push(entry_of(path, .File, now, changed)) }
+        return
+    }
+    collect_tree(base, name, path, mut delta.deleted, mut delta.unsupported)?
+    collect_tree(work, name, path, mut delta.added, mut delta.unsupported)?
+}
+
+// A fork file without read permission cannot be compared. Report it as changed
+// if its mode changed, and fail if nothing explains the refusal.
+priv fn equal_or_unreadable(base: std.os.DirFd, work: std.os.DirFd, name: str, old: std.sys.Stat, now: std.sys.Stat) -> bool
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    match try same_content(base, work, name) {
+        .Ok(same) => same,
+        .Err(e) => {
+            if e.code != std.os.EACCES || permissions(old) == permissions(now) { fail e }
+            false
+        },
+    }
+}
+
+priv fn diff_dirs(base: std.os.DirFd, work: std.os.DirFd, prefix: str,
+    rows: Map<str, ForkRow>, mut delta: ForkDelta)
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let old = checked_names(base, mut delta.unsupported)?
+    let now = Vec.new<str>()
+    for name in checked_names(work, mut delta.unsupported)? {
+        if !is_lease_marker(child_path(prefix, name)) { now.push(name.clone()) }
+    }
+    let i = 0u64
+    let j = 0u64
+    while i < old.len() || j < now.len() {
+        if j >= now.len() || (i < old.len() && old[i] < now[j]) {
+            collect_tree(base, old[i], child_path(prefix, old[i]), mut delta.deleted, mut delta.unsupported)?
+            i = i + 1
+        } else if i >= old.len() || now[j] < old[i] {
+            collect_tree(work, now[j], child_path(prefix, now[j]), mut delta.added, mut delta.unsupported)?
+            j = j + 1
+        } else {
+            diff_entry(base, work, old[i], child_path(prefix, old[i]), rows, mut delta)?
+            i = i + 1
+            j = j + 1
+        }
+    }
+}
+
+/// Compare a fork with its base slot. Files that the fork manifest proves untouched
+/// cost one `fstatat`. Every other file of equal size is compared byte by byte, so a
+/// write that restores the old size and times is still found. Permission bits count
+/// as changes. Times, ownership and lease markers do not.
+pub fn diff_fork(base_slot: PoolSlot, fork_dir: str) -> ForkDelta needs { std.os.Libc } fails { CowError } {
+    let _ = resolve_slot(base_slot)?
+    let delta = ForkDelta { slot_id: base_slot.slot_id.clone(), added: [], modified: [], deleted: [], unsupported: 0 }
+    try {
+        let parts = split_path(fork_dir)?
+        let parent = directory(parts.parent)?
+        defer std.os.DirFd.close_quiet(move parent)
+        let work = step(parent.open_dir_at_nofollow(".")?, parts.leaf)?
+        defer std.os.DirFd.close_quiet(move work)
+        let base = directory(join_path(base_slot.path, "tree"))?
+        defer std.os.DirFd.close_quiet(move base)
+        let old = metadata(base, ".")?
+        let now = metadata(work, ".")?
+        let rows = Map.new<str, ForkRow>()
+        if read_fork_manifest(parent, parts.leaf, now) is .Some(found) && found.slot_id == base_slot.slot_id {
+            for file in found.files { let _ = rows.insert(file.path.clone(), file.row) }
+        }
+        if permissions(old) != permissions(now) { delta.modified.push(entry_of(".", .Dir, now, false)) }
+        diff_dirs(base, work, "", rows, mut delta)?
+    } catch { std.os.Errno { code } => fail classify(code) }
+    delta
+}
+
+/// Throw a fork away: one atomic rename to a private name, then the removal, which
+/// also handles read-only and unreadable directories. A directory without a matching
+/// fork manifest fails with `InvalidPath` and stays untouched.
+pub fn discard_fork(fork_dir: str) needs { std.os.Libc, CowSys, std.sys.Fs } fails { CowError } {
+    validate_dir_path(fork_dir)?
+    try {
+        let parts = split_path(fork_dir)?
+        let parent = directory(parts.parent)?
+        defer std.os.DirFd.close_quiet(move parent)
+        let st = metadata(parent, parts.leaf)?
+        if st.kind == .Symlink { fail std.os.Errno { code: std.os.ELOOP } }
+        if st.kind != .Dir || read_fork_manifest(parent, parts.leaf, st).is_none() {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        if !trash_entry(parent, parts.leaf)? { fail std.os.Errno { code: std.os.ENOENT } }
+    } catch { std.os.Errno { code } => fail classify(code) }
+}

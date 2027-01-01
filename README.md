@@ -2,7 +2,13 @@
 
 A Blood 0.0.30 library for independent file and directory copies on macOS and Linux.
 Blood handles traversal, permissions, fallback, accounting and cleanup. A C11 shim
-calls the native clone and no-replace rename operations.
+calls the native clone and no-replace rename operations, sets permission bits without
+following links, and asks whether a process id exists.
+
+- **Clone** files and trees: `clone_file`, `clone_tree`, `clone_tree_where`, `clone_dir_fast`, `clone_dir_with`.
+- **Pool** prewarmed snapshots: `seed_slot`, `acquire_checkout`, `prune_pool`.
+- **Lease** checkouts so that a crash leaves no orphans: `acquire_leased_checkout`, `reap_dead_leases`.
+- **Fork** a slot, compare it, and bring its changes back: `fork`, `diff_fork`, `splice_fork`, `discard_fork`.
 
 ## Link from Blood
 
@@ -10,7 +16,7 @@ For a standalone package, pin a commit from GitHub, keep any existing FFI
 settings, and run `blood pkg lock`. Both the consuming package and the `bcow`
 dependency must grant `caps: [.Fs, .Scheduler]` (matching `bcow/package.blood`).
 At call sites, `clone_file` and `probe_cow_support` need only `std.os.Libc`,
-`CowSys`, and `std.sys.Fs`; tree and pool operations also require
+`CowSys`, and `std.sys.Fs`; operations that clone a tree also require
 `std.tasks.Tasks` (provided once via `std.tasks.PoolTasks`).
 Set any toolchain pin in the consuming workspace.
 
@@ -37,7 +43,7 @@ All file operations use real OS descriptors, even if a virtual filesystem layer
 is installed.
 
 `bcow.CowSys` is a shareable extern service. It exposes `clone_at` and
-`clone_dir_at` on macOS, `reflink` on Linux, and `publish` on both.
+`clone_dir_at` on macOS, `reflink` on Linux, and `publish`, `chmod_at` and `pid_alive` on both.
 `clone_tree` and `clone_dir_fast` also need `std.tasks.Tasks` for the walker.
 Use your existing provider or supply `std.tasks.PoolTasks` once as shown below.
 
@@ -63,7 +69,14 @@ pub fn clone_file(src: str, dst: str, allow_fallback: bool) -> CloneMode
 pub fn clone_tree(src_dir: str, dst_dir: str, skip_names: Vec<str>, allow_fallback: bool) -> CloneResult
     needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
 
+pub fn clone_tree_where(src_dir: str, dst_dir: str, allow_fallback: bool,
+    keep: (str, bool) -> bool) -> CloneResult
+    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
+
 pub fn clone_dir_fast(src_dir: str, dst_dir: str, allow_fallback: bool) -> DirClone
+    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
+
+pub fn clone_dir_with(src_dir: str, dst_dir: str, links: SymlinkPolicy, allow_fallback: bool) -> DirClone
     needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
 
 pub fn probe_cow_support(dir: str) -> bool needs { std.os.Libc, CowSys, std.sys.Fs }
@@ -83,6 +96,32 @@ pub fn prune_pool(spec: PoolSpec, now_ms: u64) -> PoolStats
 
 pub fn inspect_pool(spec: PoolSpec, now_ms: u64) -> PoolStats
     needs { std.os.Libc } fails { CowError }
+
+pub fn lease_checkout(dir: str, now_ms: u64) -> CheckoutLease
+    needs { std.os.Libc, std.sys.Fs } fails { CowError }
+
+pub fn acquire_leased_checkout(spec: PoolSpec, fingerprint: str, dest_dir: str,
+    fallback_source_dir: str, now_ms: u64) -> LeasedCheckout
+    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
+
+pub fn CheckoutLease.renew(mut lease: CheckoutLease, now_ms: u64) needs { std.os.Libc } fails { CowError }
+pub fn CheckoutLease.detach(move lease: CheckoutLease) needs { std.os.Libc } fails { CowError }
+pub fn CheckoutLease.release(move lease: CheckoutLease)
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { CowError }
+
+pub fn reap_dead_leases(dir: str, now_ms: u64, max_age_ms: u64) -> ReapStats
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { CowError }
+
+pub fn fork(base_slot: PoolSlot, dest: str) -> AcquireReceipt
+    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
+
+pub fn diff_fork(base_slot: PoolSlot, fork_dir: str) -> ForkDelta
+    needs { std.os.Libc } fails { CowError }
+
+pub fn splice_fork(base_slot: PoolSlot, fork_dir: str, target_dir: str, check_conflicts: bool) -> SpliceReceipt
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { ForkError }
+
+pub fn discard_fork(fork_dir: str) needs { std.os.Libc, CowSys, std.sys.Fs } fails { CowError }
 ```
 
 - `CloneMode.NativeCow` requires a successful `fclonefileat` with `CLONE_NOFOLLOW`
@@ -99,24 +138,36 @@ pub fn inspect_pool(spec: PoolSpec, now_ms: u64) -> PoolStats
   `false`. A successful local probe cannot predict a cross-volume clone.
 - Other errors are `NotFound`, `AlreadyExists`, `Symlink`, `InvalidPath` and
   `Io { code: i32 }` for the underlying errno. An existing destination link
-  can report `AlreadyExists`. A link in a parent path can report `InvalidPath`.
+  can report `AlreadyExists`. A link in a parent path reports `Symlink` on both
+  platforms. That includes `/tmp` and `/var` on macOS.
 
 ## Choosing a directory operation
 
 Use `clone_tree` for filtering, per-file counts, or any tree that needs
 screening. Even an empty skip list keeps these checks.
 
+Use `clone_tree_where` to decide per entry. It calls `keep(rel_path, is_dir)` once
+for each regular file and directory, in name order within a directory, files first.
+A refused directory is never opened and counts as one skip. This is the place to
+apply a path policy such as `bsafe.fence`:
+
+```blood
+bcow.clone_tree_where(source, snapshot, true) { rel, is_dir => is_dir || fence.is_allowed(rel) }?
+```
+
 Use `clone_dir_fast` only for a trusted, immutable tree whose entire contents
-you want. Prefer regular files and directories only. The native operation
-can retain symlinks and other entries the walker would skip. On macOS it
-tries one `clonefileat` call relative to the open source and destination
-parent. `DirClone.Native` means that call succeeded. There is no user-space
-walk or per-entry count. [Apple describes directory cloning](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/clonefile.2)
+you want. It leaves out symbolic links, special files and names outside UTF-8 on
+both platforms. On macOS it lists the source first. If the walker would keep every
+entry, it tries one `clonefileat` call relative to the open source and destination
+parent. Otherwise the walker runs. `DirClone.Native` means that the native call
+succeeded, and there are no per-entry counts. `clone_dir_with` takes the link policy
+as an argument. `SymlinkPolicy.Preserve` recreates each link with the same target
+text, without following it, and keeps the native call for trees with links. [Apple describes directory cloning](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/clonefile.2)
 as cloning each entry and discourages it for general use. Kernel work can
 grow with tree size.
 
 Linux uses the same walker as `clone_tree`. On macOS, a native `EEXIST`
-immediately raises `AlreadyExists`. A native `EXDEV` with fallback disabled
+immediately raises `AlreadyExists`. A clone across volumes with fallback disabled
 raises `Unsupported` before the walker can create the destination. With
 fallback enabled, a cross-volume clone uses the walker. An unsupported or
 missing directory syscall also selects the walker with the same open directories.
@@ -146,15 +197,18 @@ subdirectories in name order and restores directory permissions. Workers
 can complete other files before the first error is reported. Each hard-linked
 source name gets an independent destination file.
 
-`CloneResult` contains five `u64` fields. `files_cloned_cow` and
+`CloneResult` contains six `u64` fields and `fallback_errno`. `files_cloned_cow` and
 `files_copied_fallback` count successful files by mode. `dirs_created` includes
 the destination root. `bytes_logical` adds source file lengths. `skipped`
-counts excluded entries. Regular permission bits, including executable bits,
+counts excluded entries. `symlinks_preserved` counts links that `clone_dir_with`
+recreated. `fallback_errno` is the errno that forced the first byte copy, or `.None`
+if no file was copied by bytes. Regular permission bits, including executable bits,
 are preserved. The portable contract excludes ownership, ACLs, timestamps,
 extended attributes and special mode bits.
 
 The destination tree must be outside the source. Existing destinations are
-never replaced. A tree failure can leave completed files and directories.
+never replaced. A tree clone that fails removes everything it created, including
+read-only directories. Only a crash can leave a partial destination.
 Use a stable source when you need a consistent snapshot across files.
 
 ## Prewarmed CoW pool and isolated cache helpers
@@ -187,6 +241,17 @@ timestamps and keep package `caps: [.Fs, .Scheduler]` unchanged (no `.Clock`,
   (`hit_pool: false`). Existing non-empty directories, files, and symlinks at
   `dest_dir` fail with `CowError.AlreadyExists` untouched; existing empty
   directories are atomically replaced without leaving partial files on failure.
+- One destination has one winner. Any number of threads or processes may race for
+  the same `dest_dir` with `acquire_checkout`, `clone_cache_isolated` and `fork`.
+  One publishes, the others fail with `CowError.AlreadyExists` and remove their
+  staging directory. Only the very directory that was empty before the call can be
+  replaced. A published checkout without any entries carries a marker in the
+  sub-second part of its modification time, so nobody takes it for a free empty
+  directory until its owner changes it.
+- `AcquireReceipt.method` is the typed `CowMethod { Clonefile, Ficlone, ByteCopy }`.
+  `cow_method` stays as its text form (`clonefile`, `ficlone`, `copy`).
+  `fallback_errno` is the errno that forced the first byte copy, for example
+  `EXDEV` across volumes or `EOPNOTSUPP` on a filesystem without reflinks.
 - `clone_cache_isolated(src_cache_dir, dest_cache_dir)` stages a clone of a
   build cache or virtual environment tree via `clone_tree` (breaking hardlinks
   and skipping symlinks), verifies runtime write isolation across every cloned
@@ -200,6 +265,75 @@ timestamps and keep package `caps: [.Fs, .Scheduler]` unchanged (no `.Clock`,
   modified or removed. Pruned entries are atomically renamed to a private
   `.trash-*` name before recursive removal so concurrent readers never observe
   a partially deleted slot.
+
+## Crash-safe checkout leases
+
+A lease marks a checkout as in use by one process. The mark is a file
+`.bcow-lease.<pid>.<epoch_ms>` in the root of the checkout.
+
+```blood
+let got = bcow.acquire_leased_checkout(spec, "deps-v1", "work/job-1", "repo", now_ms)?
+// ... use work/job-1 ...
+bcow.CheckoutLease.release(move got.lease)?
+let swept = bcow.reap_dead_leases("work", now_ms, 3600000)?
+```
+
+- `acquire_leased_checkout` writes the marker before the checkout appears, so a
+  crash cannot leave a checkout without one. `lease_checkout` leases a directory
+  that exists already, such as a fork. A second lease fails with `AlreadyExists`.
+- `release` renames the checkout to a private trash name, which takes it away in
+  one step, and then removes it. `detach` keeps the checkout and ends the lease.
+  `renew` moves the timestamp. All three fail with `NotFound` if the lease is gone.
+- `reap_dead_leases(dir, now_ms, max_age_ms)` looks at the directories directly
+  below `dir`. It removes a leased checkout if its process is gone or its lease is
+  older than `max_age_ms`, even if that process still runs. Renew long jobs, or pass
+  `std.u64.MAX` to ignore age. It also removes `.bcow-acq-*` and `.bcow-trash-*`
+  directories of dead processes. Directories without a valid lease stay.
+- The marker holds the inode of its directory. A copy of a leased checkout is
+  therefore not leased, and pool slots and cache clones leave markers out.
+- Process ids mean something only inside one PID namespace. Do not run the reaper
+  on a directory that containers with separate namespaces share.
+
+## Forks: try changes, then bring them back
+
+`fork` gives an isolated copy of a pool slot. `splice_fork` applies what changed
+there to another tree that came from the same slot.
+
+```blood
+let slot = bcow.seed_slot(spec, "repo", "base-v1", now_ms)?
+let _ = bcow.fork(slot, "attempt")?
+// ... let an agent or a build edit attempt/ ...
+let delta = bcow.diff_fork(slot, "attempt")?
+let done = bcow.splice_fork(slot, "attempt", "repo", true)?
+bcow.discard_fork("attempt")?
+```
+
+- `fork(base_slot, dest)` checks the slot against its manifest, clones it under the
+  `acquire_checkout` rules and writes a fork manifest `.bcow-fork.<hash>` beside
+  `dest`. Slot age does not matter. A missing slot fails with `NotFound`. The time
+  grows with the number of files. On an Apple silicon Mac with APFS, the best of 20
+  release-build runs took 1.6 ms for 26 files and 2.7 ms for 100. Filesystems
+  without reflinks copy bytes and take longer.
+- `diff_fork` returns `added`, `modified` and `deleted` entries with kind, size, mode
+  and modification time, parents before children. The manifest proves most files
+  untouched by inode, size, modification time and change time. Every other file of
+  equal size is compared byte by byte, so an edit that restores the old size and time is
+  found too. Permission bits count as changes. Times, ownership and lease markers do not.
+- `splice_fork(.., check_conflicts: true)` first compares every path in the delta with
+  the slot. If the target differs anywhere, it fails with `ForkError.Conflict { paths }`
+  and changes nothing. Changes to paths that the fork did not touch never conflict.
+  With `false`, the fork wins over changed files. Entries that the slot never had are
+  kept (`dirs_retained`), and links in parent paths still fail with `Conflict`.
+- Each file changes in one atomic rename, and any failure undoes the earlier steps.
+  The splice as a whole is not one atomic step for a reader, and it does not sync to
+  stable storage. Keep the fork quiet during a splice, and do not write to the same
+  target files at the same moment. If the process is killed or the undo itself fails
+  (`RollbackIncomplete`), the replaced files are in `.bcow-splice-*` in the target.
+- Links that the fork added are recreated verbatim. Sockets, pipes, devices and names
+  outside UTF-8 count as `unsupported`, and `splice_fork` refuses such a fork.
+- `discard_fork` renames the fork away in one step and then removes it, including
+  read-only and unreadable directories. It refuses any directory without a matching
+  fork manifest, so it cannot remove a project by mistake.
 
 ## Verify
 
@@ -219,6 +353,8 @@ The macOS tests require an APFS temporary directory and exercise copying from
 the system volume to the data volume, including `/usr/share/dict`. Linux tests
 probe for reflinks and exercise cross-device fallback when `/dev/shm` is on
 a separate filesystem. Both suites verify in-place writes, repeated filters,
-parallel failure order and a 256-file nested tree.
+parallel failure order and a 256-file nested tree. Seeded property tests compare
+`diff_fork` and `splice_fork` with plain snapshots of random edits, and race tests
+check that every contested destination has one winner.
 
 MIT licensed.

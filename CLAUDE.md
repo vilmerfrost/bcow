@@ -10,10 +10,13 @@ independent writes, strict fallback and deterministic error order.
 Keep `CowSys` a public shareable extern service and preserve
 `caps: [.Fs, .Scheduler]` in `package.blood` (and in consumer `Dep` snippets).
 `clone_file` and `probe_cow_support` do not require `std.tasks.Tasks` at call
-sites; supply `std.tasks.Tasks` separately for `clone_tree`, `clone_dir_fast`,
-`seed_slot`, `acquire_checkout`, and `clone_cache_isolated`.
+sites; supply `std.tasks.Tasks` separately for `clone_tree`, `clone_tree_where`,
+`clone_dir_fast`, `clone_dir_with`, `seed_slot`, `acquire_checkout`,
+`acquire_leased_checkout`, `fork`, and `clone_cache_isolated`.
 Pool helpers accept caller-supplied `now_ms: u64` timestamps, publish slots
 atomically with BLAKE3-verified `.bcow-slot.meta` manifests, reject unsafe
 keys and non-empty destinations, and verify cross-checkout write isolation.
 Check that native `EEXIST` and strict `EXDEV` stop before the walker can
-create a destination.
+create a destination. Leases live in `src/lease.blood`, forks and diffs in
+`src/fork.blood`, and splices in `src/splice.blood`. Keep `CowError` closed, one
+winner per destination, and equal link results on macOS and Linux (see AGENTS.md).

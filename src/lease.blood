@@ -1,0 +1,344 @@
+namespace bcow
+
+priv const LEASE_PREFIX: str = ".bcow-lease."
+priv const DROP_PREFIX: str = ".bcow-trash-"
+priv const MAX_PID: u64 = 2147483647
+
+/// A crash-safe claim on one checkout directory. The claim is the marker file
+/// `.bcow-lease.<pid>.<epoch_ms>` in the root of the checkout. If the process dies
+/// before `release`, `reap_dead_leases` removes the checkout later.
+@derive(Eq, Show, std.Json)
+pub struct CheckoutLease {
+    pub path: str,
+    pub marker: str,
+    pub pid: u64,
+    pub epoch_ms: u64,
+}
+
+/// A checkout and the lease that was published together with it.
+@derive(Eq, Show, std.Json)
+pub struct LeasedCheckout {
+    pub receipt: AcquireReceipt,
+    pub lease: CheckoutLease,
+}
+
+/// What one `reap_dead_leases` pass found.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ReapStats {
+    /// Leased checkouts that stay, because their process lives and their age is within the limit.
+    pub live: u64 = 0,
+    /// Checkouts removed because their process is gone.
+    pub dead: u64 = 0,
+    /// Checkouts removed because their lease passed the age limit.
+    pub expired: u64 = 0,
+    /// Abandoned staging and trash directories removed.
+    pub leftovers: u64 = 0,
+}
+
+@derive(Copy, Eq, Show)
+priv struct LeaseClaim { pid: u64, epoch_ms: u64 }
+
+@derive(Copy, Eq, Show)
+priv enum LeaseState { Unleased, Live, Dead, Expired }
+
+priv fn lease_marker(pid: u64, epoch_ms: u64) -> str { "$LEASE_PREFIX$pid.$epoch_ms" }
+
+// Accept only the exact spelling that lease_marker writes.
+priv fn parse_lease_marker(name: str) -> Option<LeaseClaim> {
+    if !name.starts_with(LEASE_PREFIX) { return .None }
+    let rest = name[LEASE_PREFIX.len()..name.len()].clone()
+    let parts = rest.split(".")
+    if parts.len() != 2 { return .None }
+    let pid: Option<u64> = try std.num.parse_u64(parts[0])
+    let epoch: Option<u64> = try std.num.parse_u64(parts[1])
+    let .Some(pid) = pid else { return .None }
+    let .Some(epoch_ms) = epoch else { return .None }
+    if pid == 0 || pid > MAX_PID || lease_marker(pid, epoch_ms) != name { return .None }
+    .Some(LeaseClaim { pid, epoch_ms })
+}
+
+priv fn is_lease_marker(rel: str) -> bool { parse_lease_marker(rel).is_some() }
+
+// The marker holds the inode of its own directory. A copy of a leased checkout
+// has another inode, so the reaper never mistakes the copy for the original.
+priv fn lease_body(dir: std.os.DirFd) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let st = metadata(dir, ".")?
+    "${st.inode_hi}:${st.inode}\n"
+}
+
+// For cleanup after the real outcome is settled. A failure here must not replace that outcome.
+priv fn best_effort<T>(_outcome: Result<T, std.os.Errno>) {}
+
+// Give the owner full access to a directory. Returns the old mode if it changed.
+priv fn unlock_dir(dir: std.os.DirFd) -> Option<u32> needs { std.os.Libc } fails { std.os.Errno } {
+    let mode = metadata(dir, ".")?.mode.to_u32() & 511u32
+    if (mode & 448u32) == 448u32 { return .None }
+    std.os.fchmod(dir.raw_fd(), mode | 448u32)?
+    .Some(mode)
+}
+
+priv fn relock_dir(dir: std.os.DirFd, old: Option<u32>) needs { std.os.Libc } {
+    if old is .Some(mode) { best_effort(try std.os.fchmod(dir.raw_fd(), mode)) }
+}
+
+priv fn write_marker(dir: std.os.DirFd, marker: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let old = unlock_dir(dir)?
+    defer relock_dir(dir, old)
+    let fd = create(dir, marker)?
+    errdefer { let _ = try dir.unlink_at(marker, 0) }
+    defer std.os.close(move fd)?
+    std.os.write_all(fd, std.bytes.of_str(lease_body(dir)?))?
+}
+
+// Put the marker into a private stage, so that no crash can separate the
+// published checkout from its lease.
+priv fn mark_stage(parent: std.os.DirFd, stage_name: str, marker: str) needs { std.os.Libc } fails { CowError } {
+    if marker.is_empty() { return }
+    try {
+        let dir = parent.open_dir_at_nofollow(stage_name)?
+        defer std.os.DirFd.close_quiet(move dir)
+        write_marker(dir, marker)?
+    } catch { std.os.Errno { code } => fail classify(code) }
+}
+
+priv fn read_small(dir: std.os.DirFd, name: str) -> Option<str> needs { std.os.Libc } {
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let .Ok(fd) = try dir.open_at_bytes(name, flags, 0u32) else { return .None }
+    defer std.os.close_quiet(move fd)
+    let .Ok(st) = try fd.fstat() else { return .None }
+    if std.sys.stat_meta(st).kind != .File { return .None }
+    let .Ok(bytes) = try read_fd_bounded(fd, 256) else { return .None }
+    let .Ok(text) = try bytes.to_str() else { return .None }
+    .Some(move text)
+}
+
+priv fn holds_marker(dir: std.os.DirFd, marker: str) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let body = lease_body(dir)?
+    read_small(dir, marker) is .Some(text) && text == body
+}
+
+// A checkout with several valid markers is as alive as its best one.
+priv fn lease_state(dir: std.os.DirFd, now_ms: u64, max_age_ms: u64) -> LeaseState
+    needs { std.os.Libc, CowSys } fails { std.os.Errno }
+{
+    let state = LeaseState.Unleased
+    for name in list_dir_names(dir)? {
+        let .Some(claim) = parse_lease_marker(name) else { continue }
+        if !holds_marker(dir, name)? { continue }
+        if CowSys.pid_alive(claim.pid.to_i32()) == 0 {
+            if state is .Unleased { state = .Dead }
+        } else if is_expired(claim.epoch_ms, max_age_ms, now_ms) {
+            state = .Expired
+        } else {
+            return .Live
+        }
+    }
+    state
+}
+
+// Clear the way for removal below directories that their owner made unreadable.
+priv fn unlock_tree(parent: std.os.DirFd, name: [u8]) needs { std.os.Libc, CowSys } fails { std.os.Errno } {
+    try {
+        provide { std.mem.Arena } {
+            let _ = CowSys.chmod_at(parent.raw_fd(), std.ffi.CStr.from_bytes(name)?, 448u32)?
+        }
+    } catch {
+        std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL },
+        std.os.Errno { code } => fail std.os.Errno { code },
+    }
+    let dir = parent.open_dir_at_nofollow_bytes(name)?
+    defer std.os.DirFd.close_quiet(move dir)
+    for entry in raw_entries(dir)? {
+        if entry.is_dir { unlock_tree(dir, entry.name)? }
+    }
+}
+
+priv fn remove_locked_entry(parent: std.os.DirFd, name: str) needs { std.os.Libc, CowSys } fails { std.os.Errno } {
+    match try remove_entry_at(parent, name) {
+        .Ok(_) => {},
+        .Err(e) => {
+            if e.code != std.os.EACCES { fail e }
+            unlock_tree(parent, std.bytes.of_str(name))?
+            remove_entry_at(parent, name)?
+        },
+    }
+}
+
+// One atomic rename takes the directory away. The slow removal happens under a
+// private name that carries our pid, so a crash leaves work for the reaper.
+priv fn trash_entry(parent: std.os.DirFd, leaf: str) -> bool
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno }
+{
+    let (pid, nonce) = std.sys.Fs.temp_seed("bcow-trash")
+    let trash = "$DROP_PREFIX$pid-$nonce"
+    match try parent.rename_at_bytes(leaf, parent, trash) {
+        .Ok(_) => {},
+        .Err(e) => {
+            if e.code == std.os.ENOENT { return false }
+            fail e
+        },
+    }
+    best_effort(try parent.unlink_at(fork_manifest_name(leaf), 0))
+    remove_locked_entry(parent, trash)?
+    true
+}
+
+// The pid in `<prefix><pid>-<nonce>`, or none for any other name.
+priv fn leftover_pid(name: str) -> Option<u64> {
+    let prefix = if name.starts_with(DROP_PREFIX) { DROP_PREFIX }
+        else if name.starts_with(ACQ_STAGE_PREFIX) { ACQ_STAGE_PREFIX }
+        else { return .None }
+    let rest = name[prefix.len()..name.len()].clone()
+    let parts = rest.split("-")
+    if parts.len() != 2 { return .None }
+    let pid: Option<u64> = try std.num.parse_u64(parts[0])
+    let nonce: Option<u64> = try std.num.parse_u64(parts[1])
+    if pid is .Some(n) && n > 0 && n <= MAX_PID && nonce.is_some() { .Some(n) } else { .None }
+}
+
+priv fn lease_error(code: i32) -> CowError {
+    // Someone else holds the directory lock, so the directory is already claimed.
+    if code == std.os.EAGAIN { .AlreadyExists } else { classify(code) }
+}
+
+priv fn own_pid() -> u64 needs { std.sys.Fs } {
+    let (pid, _) = std.sys.Fs.temp_seed("bcow-lease")
+    pid.to_u64()
+}
+
+/// Lease an existing checkout or fork for this process. A directory that already
+/// carries a lease fails with `AlreadyExists`.
+pub fn lease_checkout(dir: str, now_ms: u64) -> CheckoutLease
+    needs { std.os.Libc, std.sys.Fs } fails { CowError }
+{
+    validate_dir_path(dir)?
+    let pid = own_pid()
+    let marker = lease_marker(pid, now_ms)
+    try {
+        let _ = split_path(dir)?
+        let root = directory(dir)?
+        defer std.os.DirFd.close_quiet(move root)
+        lock_dir(root)?
+        for name in list_dir_names(root)? {
+            if is_lease_marker(name) && holds_marker(root, name)? { fail std.os.Errno { code: std.os.EEXIST } }
+        }
+        write_marker(root, marker)?
+    } catch { std.os.Errno { code } => fail lease_error(code) }
+    CheckoutLease { path: dir.clone(), marker, pid, epoch_ms: now_ms }
+}
+
+/// `acquire_checkout` with a lease. The marker is in the checkout before the
+/// checkout appears at `dest_dir`, so a crash at any point leaves nothing that
+/// `reap_dead_leases` cannot find.
+pub fn acquire_leased_checkout(spec: PoolSpec, fingerprint: str, dest_dir: str,
+    fallback_source_dir: str, now_ms: u64) -> LeasedCheckout
+    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
+{
+    let pid = own_pid()
+    let marker = lease_marker(pid, now_ms)
+    let receipt = acquire_marked(spec, fingerprint, dest_dir, fallback_source_dir, now_ms, marker)?
+    LeasedCheckout {
+        receipt,
+        lease: CheckoutLease { path: dest_dir.clone(), marker, pid, epoch_ms: now_ms },
+    }
+}
+
+/// Move the lease to a new timestamp, so that a long job does not pass the age limit.
+/// Fails with `NotFound` if the lease is gone.
+pub fn CheckoutLease.renew(mut lease: CheckoutLease, now_ms: u64) needs { std.os.Libc } fails { CowError } {
+    if now_ms == lease.epoch_ms { return }
+    let next = lease_marker(lease.pid, now_ms)
+    try {
+        let root = directory(lease.path)?
+        defer std.os.DirFd.close_quiet(move root)
+        lock_dir(root)?
+        if !holds_marker(root, lease.marker)? { fail std.os.Errno { code: std.os.ENOENT } }
+        // The new marker exists before the old one goes, so the checkout is never unleased.
+        write_marker(root, next)?
+        drop_marker(root, lease.marker)?
+    } catch { std.os.Errno { code } => fail lease_error(code) }
+    lease.marker = next
+    lease.epoch_ms = now_ms
+}
+
+priv fn drop_marker(root: std.os.DirFd, marker: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let old = unlock_dir(root)?
+    defer relock_dir(root, old)
+    root.unlink_at(marker, 0)?
+}
+
+/// Give up the lease but keep the checkout. Nothing reaps it after that.
+pub fn CheckoutLease.detach(move lease: CheckoutLease) needs { std.os.Libc } fails { CowError } {
+    try {
+        let root = directory(lease.path)?
+        defer std.os.DirFd.close_quiet(move root)
+        lock_dir(root)?
+        if !holds_marker(root, lease.marker)? { fail std.os.Errno { code: std.os.ENOENT } }
+        drop_marker(root, lease.marker)?
+    } catch { std.os.Errno { code } => fail lease_error(code) }
+}
+
+/// Remove the checkout: one atomic rename to a private name, then the removal.
+/// Fails with `NotFound` and removes nothing if this lease no longer holds the path.
+pub fn CheckoutLease.release(move lease: CheckoutLease)
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { CowError }
+{
+    try {
+        let parts = split_path(lease.path)?
+        let parent = directory(parts.parent)?
+        defer std.os.DirFd.close_quiet(move parent)
+        let root = step(parent.open_dir_at_nofollow(".")?, parts.leaf)?
+        defer std.os.DirFd.close_quiet(move root)
+        lock_dir(root)?
+        if !holds_marker(root, lease.marker)? || !trash_entry(parent, parts.leaf)? {
+            fail std.os.Errno { code: std.os.ENOENT }
+        }
+    } catch { std.os.Errno { code } => fail lease_error(code) }
+}
+
+/// Remove the leased checkouts directly below `dir` whose process is gone or whose
+/// lease is older than `max_age_ms`, plus staging and trash directories of dead
+/// processes. Directories without a valid lease are never touched. Pass
+/// `std.u64.MAX` to ignore age. Every user of `dir` must share one PID namespace.
+pub fn reap_dead_leases(dir: str, now_ms: u64, max_age_ms: u64) -> ReapStats
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { CowError }
+{
+    validate_dir_path(dir)?
+    let stats = ReapStats {}
+    try {
+        let parent = directory(dir)?
+        defer std.os.DirFd.close_quiet(move parent)
+        for name in list_dir_names(parent)? {
+            if leftover_pid(name) is .Some(pid) {
+                if CowSys.pid_alive(pid.to_i32()) == 0 && trash_entry(parent, name)? {
+                    stats.leftovers = stats.leftovers + 1
+                }
+                continue
+            }
+            match reap_one(parent, name, now_ms, max_age_ms)? {
+                .Unleased => {},
+                .Live => { stats.live = stats.live + 1 },
+                .Dead => { stats.dead = stats.dead + 1 },
+                .Expired => { stats.expired = stats.expired + 1 },
+            }
+        }
+    } catch { std.os.Errno { code } => fail classify(code) }
+    stats
+}
+
+priv fn reap_one(parent: std.os.DirFd, name: str, now_ms: u64, max_age_ms: u64) -> LeaseState
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno }
+{
+    // Files, links, vanished entries and directories we cannot read carry no lease of ours.
+    let .Ok(root) = try parent.open_dir_at_nofollow(name) else { return .Unleased }
+    defer std.os.DirFd.close_quiet(move root)
+    let first = lease_state(root, now_ms, max_age_ms)?
+    if first is .Unleased | .Live { return first }
+    // renew and release take the same lock. Judge again while we hold it.
+    if (try lock_dir(root)).is_err() { return .Live }
+    let state = lease_state(root, now_ms, max_age_ms)?
+    if state is .Unleased | .Live { return state }
+    let .Ok(here) = try metadata(parent, name) else { return .Unleased }
+    if here.file_id() != metadata(root, ".")?.file_id() { return .Unleased }
+    if trash_entry(parent, name)? { state } else { .Unleased }
+}

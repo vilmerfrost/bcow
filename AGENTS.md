@@ -15,16 +15,28 @@ Keep `CowSys` a public shareable extern service. Consuming packages declare
 `caps: [.Fs, .Scheduler]` on both the package and the `bcow` `Dep` (matching
 `package.blood`); at call sites, `clone_file` and `probe_cow_support` do not
 require `std.tasks.Tasks`, while `clone_tree`, `clone_dir_fast`, `seed_slot`,
-`acquire_checkout`, and `clone_cache_isolated` require `std.tasks.Tasks`.
+`clone_tree_where`, `clone_dir_with`, `acquire_checkout`, `acquire_leased_checkout`,
+`fork` and `clone_cache_isolated` require `std.tasks.Tasks`.
 Provide a scheduler once at the program or test boundary. Return native `EEXIST`
 and reject strict `EXDEV` before walking. Normalize macOS `EOPNOTSUPP` to
 `ENOTSUP` for clones and publication. Keep `<stdio.h>` in the macOS branch.
 Keep `clone_dir_fast` opt-in for trusted, immutable trees. Never
 select it from `clone_tree`, even when the exclusion set is empty.
+Use the native directory call only when `walker_keeps_all` says that the walker
+would keep every entry, so macOS and Linux give the same tree. Never scrub links
+after a native clone: `bsap` reads `DirClone.Native` as "all links are there".
+List a borrowed `DirFd` through `reopen`, because a second pass over one descriptor
+finds nothing. Remove the partial destination when a walk fails.
+Do not add variants to `CowError`; downstream code matches it exhaustively. Put new
+failures in their own type, as `ForkError` does.
+Publish checkouts only through `publish_staged_dir`. It gives each destination one
+winner and may replace only the empty directory pinned by `check_dest_available`.
+Treat a fork file as untouched only on a full manifest row. Compare bytes otherwise.
 Keep the open-file type check for `DT_REG` and fold parallel results in
 sorted name order. Keep `caps: [.Fs, .Scheduler]` strict in `package.blood`:
 pool helpers in `src/pool.blood` accept caller-supplied `now_ms: u64`
-timestamps rather than requiring `.Clock`, `.Env`, or `.Process`.
+timestamps rather than requiring `.Clock`, `.Env`, or `.Process`. Leases ask the
+shim's `bcow_pid_alive` (signal 0) and never send a signal.
 Keep `.bcow-slot.meta` writes durable with BLAKE3 `integrity_tag` validation,
 reject traversal in `cache_key`, `slot_id`, and directory paths, refuse
 existing non-empty `dest_dir` targets, and verify cross-checkout write

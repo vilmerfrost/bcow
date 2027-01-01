@@ -1,0 +1,453 @@
+namespace bcow
+
+priv const SPLICE_PREFIX: str = ".bcow-splice-"
+
+/// What `splice_fork` did to the target.
+@derive(Eq, Show, std.Json)
+pub struct SpliceReceipt {
+    pub target_path: str,
+    pub added: u64 = 0,
+    pub modified: u64 = 0,
+    pub deleted: u64 = 0,
+    /// Directories that the fork deleted but that hold entries the slot never had.
+    /// They stay. Only possible without conflict checks.
+    pub dirs_retained: u64 = 0,
+    pub files_cloned_cow: u64 = 0,
+    pub files_copied_fallback: u64 = 0,
+    pub bytes_logical: u64 = 0,
+    /// The errno that forced the first byte copy. `.None` when no file was copied by bytes.
+    pub fallback_errno: Option<i32> = .None,
+}
+
+/// Why a splice was refused.
+@derive(Eq, Show)
+pub enum ForkError {
+    /// The target no longer matches the base slot at these paths. The target is unchanged.
+    Conflict { paths: Vec<str> },
+    /// The splice failed and so did undoing it. The replaced files are in this directory of the target.
+    RollbackIncomplete { backup_dir: str },
+    /// The splice failed for another reason. The target is unchanged.
+    Cow { error: CowError },
+}
+
+// The target does not hold what the splice expected at this path.
+@derive(Eq, Show)
+priv struct Diverged { path: str }
+
+// One step back. Steps run in reverse order.
+priv enum Undo {
+    RemoveFile { path: str },
+    RemoveDir { path: str },
+    MakeDir { path: str, mode: u32 },
+    Restore { path: str, backup: str },
+    SetMode { path: str, mode: u32 },
+}
+
+priv struct SpliceRun {
+    check: bool,
+    names: u64,
+    undo: Vec<Undo>,
+    receipt: SpliceReceipt,
+}
+
+priv fn parent_of(rel: str) -> str {
+    std.path.parent(rel) ?? ""
+}
+
+priv fn leaf_of(rel: str) -> str { std.path.file_name(rel) ?? rel.clone() }
+
+// Open a directory below a pinned root, one no-follow component at a time.
+priv fn open_below(root: std.os.DirFd, rel: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = root.open_dir_at_nofollow(".")?
+    for part in rel.split("/") {
+        if !part.is_empty() && part != "." { dir = step(move dir, part)? }
+    }
+    move dir
+}
+
+priv fn blocks_path(code: i32) -> bool {
+    code == std.os.ENOENT || code == std.os.ENOTDIR || code == std.os.ELOOP
+}
+
+// What stands at a target path, or none if it or a directory above it is missing or no directory.
+priv fn stat_below(root: std.os.DirFd, rel: str) -> Option<std.sys.Stat> needs { std.os.Libc } fails { std.os.Errno } {
+    if rel == "." { return .Some(metadata(root, ".")?) }
+    let found = try {
+        let dir = open_below(root, parent_of(rel))?
+        defer std.os.DirFd.close_quiet(move dir)
+        metadata(dir, leaf_of(rel))?
+    }
+    match found {
+        .Ok(st) => .Some(st),
+        .Err(e) => {
+            if !blocks_path(e.code) { fail e }
+            .None
+        },
+    }
+}
+
+// True while the target still holds exactly what the slot held at `rel`.
+priv fn matches_base(base: std.os.DirFd, target: std.os.DirFd, rel: str, deleted: bool, mut seen: Map<str, std.sys.Stat>) -> bool
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let .Some(now) = stat_below(target, rel)? else { return false }
+    let .Some(old) = stat_below(base, rel)? else { return false }
+    if old.kind != now.kind || permissions(old) != permissions(now) { return false }
+    if old.kind == .Dir {
+        if !deleted { return true }
+        // A deleted directory must hold nothing that the slot did not hold.
+        let old_dir = open_below(base, rel)?
+        defer std.os.DirFd.close_quiet(move old_dir)
+        let now_dir = open_below(target, rel)?
+        defer std.os.DirFd.close_quiet(move now_dir)
+        let strange = 0u64
+        for name in checked_names(now_dir, mut strange)? {
+            if (try metadata(old_dir, name)).is_err() { return false }
+        }
+        return strange == 0
+    }
+    let old_dir = open_below(base, parent_of(rel))?
+    defer std.os.DirFd.close_quiet(move old_dir)
+    let now_dir = open_below(target, parent_of(rel))?
+    defer std.os.DirFd.close_quiet(move now_dir)
+    let leaf = leaf_of(rel)
+    let same = if old.kind == .Symlink { link_text(old_dir, leaf)? == link_text(now_dir, leaf)? }
+        else { old.len == now.len && same_content(old_dir, now_dir, leaf)? }
+    let _ = seen.insert(rel.clone(), now)
+    same
+}
+
+// Every delta path where the target differs from the slot. Nothing is changed yet.
+priv fn find_conflicts(base: std.os.DirFd, target: std.os.DirFd, delta: ForkDelta, mut seen: Map<str, std.sys.Stat>) -> Vec<str>
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let out = Vec.new<str>()
+    let gone = Set.new<str>()
+    let made = Set.new<str>()
+    for entry in delta.deleted {
+        let _ = gone.insert(entry.path.clone())
+        if !matches_base(base, target, entry.path, true, mut seen)? { out.push(entry.path.clone()) }
+    }
+    for entry in delta.modified {
+        if !matches_base(base, target, entry.path, false, mut seen)? { out.push(entry.path.clone()) }
+    }
+    for entry in delta.added {
+        if entry.kind is .Dir { let _ = made.insert(entry.path.clone()) }
+        let above = parent_of(entry.path)
+        // The deletion check covers a path that changed kind, and a new parent covers its children.
+        if gone.contains(entry.path) || made.contains(above) { continue }
+        let parent_ready = above.is_empty() || ((stat_below(target, above)?) is .Some(st) && st.kind == .Dir)
+        if !parent_ready || stat_below(target, entry.path)?.is_some() { out.push(entry.path.clone()) }
+    }
+    out.sort()
+    out
+}
+
+// The change time is left out: backing up one hard link moves it for all the others.
+priv fn same_version(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.file_id() == b.file_id() && a.len == b.len && a.modified == b.modified && a.mode == b.mode
+}
+
+// The target's directory for `rel`. Without checks, missing directories are created.
+priv fn open_target_dir(target: std.os.DirFd, rel: str, mut run: SpliceRun) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno, Diverged }
+{
+    match try open_below(target, rel) {
+        .Ok(dir) => return move dir,
+        .Err(e) => {
+            if !blocks_path(e.code) { fail e }
+            if run.check || e.code != std.os.ENOENT { fail Diverged { path: rel.clone() } }
+        },
+    }
+    let above = open_target_dir(target, parent_of(rel), mut run)?
+    defer std.os.DirFd.close_quiet(move above)
+    let old = unlock_dir(above)?
+    defer relock_dir(above, old)
+    above.mkdir_at_bytes(leaf_of(rel), 493u32)?
+    run.undo.push(.RemoveDir { path: rel.clone() })
+    above.open_dir_at_nofollow(leaf_of(rel))?
+}
+
+priv fn remove_step(target: std.os.DirFd, stage: std.os.DirFd, entry: ForkEntry,
+    seen: Map<str, std.sys.Stat>, mut run: SpliceRun)
+    needs { std.os.Libc } fails { std.os.Errno, Diverged }
+{
+    let .Some(now) = stat_below(target, entry.path)? else {
+        // Already gone. Only a checked splice minds.
+        if run.check { fail Diverged { path: entry.path.clone() } }
+        return
+    }
+    if (entry.kind is .Dir) != (now.kind == .Dir) { fail Diverged { path: entry.path.clone() } }
+    let dir = open_below(target, parent_of(entry.path))?
+    defer std.os.DirFd.close_quiet(move dir)
+    let old = unlock_dir(dir)?
+    defer relock_dir(dir, old)
+    let leaf = leaf_of(entry.path)
+    if entry.kind is .Dir {
+        match try dir.unlink_at(leaf, std.os.AT_REMOVEDIR) {
+            .Ok(_) => run.undo.push(.MakeDir { path: entry.path.clone(), mode: permissions(now) }),
+            .Err(e) => {
+                if e.code != std.os.ENOTEMPTY && e.code != std.os.EEXIST { fail e }
+                if run.check { fail Diverged { path: entry.path.clone() } }
+                run.receipt.dirs_retained = run.receipt.dirs_retained + 1
+                return
+            },
+        }
+    } else {
+        check_version(entry.path, now, seen, run.check)?
+        let backup = next_name("b", mut run)
+        dir.rename_at_bytes(leaf, stage, backup)?
+        run.undo.push(.Restore { path: entry.path.clone(), backup })
+    }
+    run.receipt.deleted = run.receipt.deleted + 1
+}
+
+priv fn next_name(kind: str, mut run: SpliceRun) -> str {
+    run.names = run.names + 1
+    "$kind${run.names}"
+}
+
+// A checked splice refuses a file that changed after find_conflicts read it.
+priv fn check_version(path: str, now: std.sys.Stat, seen: Map<str, std.sys.Stat>, check: bool) fails { Diverged } {
+    if !check { return }
+    if seen.lookup(path) is .Some(before) && same_version(before, now) { return }
+    fail Diverged { path: path.clone() }
+}
+
+// Copy one file or link out of the fork under a name that must be free.
+priv fn place(work_dir: std.os.DirFd, leaf: str, to: std.os.DirFd, name: str, kind: EntryKind, mut run: SpliceRun)
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno }
+{
+    if kind is .Symlink {
+        std.os.symlinkat(link_text(work_dir, leaf)?, to, name)?
+        return
+    }
+    let file = clone_at(work_dir, leaf, to, name, true)?
+    if file.mode is .NativeCow { run.receipt.files_cloned_cow = run.receipt.files_cloned_cow + 1 }
+    else {
+        run.receipt.files_copied_fallback = run.receipt.files_copied_fallback + 1
+        if run.receipt.fallback_errno.is_none() { run.receipt.fallback_errno = file.refused }
+    }
+    run.receipt.bytes_logical = run.receipt.bytes_logical + file.size
+}
+
+// Put a new or changed entry in place. A replaced file changes in one atomic rename.
+priv fn put_step(work: std.os.DirFd, target: std.os.DirFd, stage: std.os.DirFd, entry: ForkEntry,
+    fresh: bool, seen: Map<str, std.sys.Stat>, mut run: SpliceRun)
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno, Diverged }
+{
+    let leaf = leaf_of(entry.path)
+    let dir = open_target_dir(target, parent_of(entry.path), mut run)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let old = unlock_dir(dir)?
+    defer relock_dir(dir, old)
+    let now: Option<std.sys.Stat> = match try metadata(dir, leaf) {
+        .Ok(st) => .Some(st),
+        .Err(e) => {
+            if e.code != std.os.ENOENT { fail e }
+            .None
+        },
+    }
+    if run.check && now.is_some() == fresh { fail Diverged { path: entry.path.clone() } }
+    if now is .Some(st) && (st.kind == .Dir) != (entry.kind is .Dir) { fail Diverged { path: entry.path.clone() } }
+    if entry.kind is .Dir {
+        if now.is_some() { return }
+        dir.mkdir_at_bytes(leaf, 448u32)?
+        run.undo.push(.RemoveDir { path: entry.path.clone() })
+        return
+    }
+    let work_dir = open_below(work, parent_of(entry.path))?
+    defer std.os.DirFd.close_quiet(move work_dir)
+    if now.is_none() {
+        match try place(work_dir, leaf, dir, leaf, entry.kind, mut run) {
+            .Ok(_) => run.undo.push(.RemoveFile { path: entry.path.clone() }),
+            .Err(e) => {
+                if e.code == std.os.EEXIST { fail Diverged { path: entry.path.clone() } }
+                fail e
+            },
+        }
+        return
+    }
+    let ready = next_name("n", mut run)
+    place(work_dir, leaf, stage, ready, entry.kind, mut run)?
+    let backup = next_name("b", mut run)
+    // A second link keeps the very same file for an undo. Copy where links are refused.
+    let linked = (try dir.link_at_bytes(leaf, stage, backup, 0)).is_ok()
+    if !linked { let _ = clone_at(dir, leaf, stage, backup, true)? }
+    let held = if linked { metadata(stage, backup)? } else { metadata(dir, leaf)? }
+    check_version(entry.path, held, seen, run.check)?
+    stage.rename_at_bytes(ready, dir, leaf)?
+    run.undo.push(.Restore { path: entry.path.clone(), backup })
+}
+
+priv fn mode_step(target: std.os.DirFd, entry: ForkEntry, mut run: SpliceRun) needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = open_below(target, entry.path)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let mode = permissions(metadata(dir, ".")?)
+    if mode == entry.mode { return }
+    std.os.fchmod(dir.raw_fd(), entry.mode)?
+    run.undo.push(.SetMode { path: entry.path.clone(), mode })
+}
+
+priv fn run_steps(work: std.os.DirFd, target: std.os.DirFd, stage: std.os.DirFd, delta: ForkDelta,
+    seen: Map<str, std.sys.Stat>, mut run: SpliceRun)
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { std.os.Errno, Diverged }
+{
+    // Children come after their parents in a delta, so walk deletions backwards.
+    let i = delta.deleted.len()
+    while i > 0 {
+        i = i - 1
+        remove_step(target, stage, delta.deleted[i], seen, mut run)?
+    }
+    for entry in delta.added {
+        put_step(work, target, stage, entry, true, seen, mut run)?
+        run.receipt.added = run.receipt.added + 1
+    }
+    for entry in delta.modified {
+        if !(entry.kind is .Dir) { put_step(work, target, stage, entry, false, seen, mut run)? }
+        run.receipt.modified = run.receipt.modified + 1
+    }
+    // Directory modes come last and deepest first, because they can lock their parents.
+    let j = delta.added.len()
+    while j > 0 {
+        j = j - 1
+        if delta.added[j].kind is .Dir { mode_step(target, delta.added[j], mut run)? }
+    }
+    let k = delta.modified.len()
+    while k > 0 {
+        k = k - 1
+        let entry = delta.modified[k]
+        if entry.kind is .Dir && entry.path != "." { mode_step(target, entry, mut run)? }
+    }
+    for entry in delta.modified {
+        if entry.path == "." {
+            // Stay writable for the cleanup. splice_into sets the exact mode at the very end.
+            let mode = permissions(metadata(target, ".")?)
+            std.os.fchmod(target.raw_fd(), entry.mode | 448u32)?
+            run.undo.push(.SetMode { path: entry.path.clone(), mode })
+        }
+    }
+}
+
+priv fn undo_step(target: std.os.DirFd, stage: std.os.DirFd, item: Undo) needs { std.os.Libc } fails { std.os.Errno } {
+    let path = match item {
+        .RemoveFile { path } => path.clone(),
+        .RemoveDir { path } => path.clone(),
+        .MakeDir { path, .. } => path.clone(),
+        .Restore { path, .. } => path.clone(),
+        .SetMode { path, mode } => {
+            let dir = open_below(target, path)?
+            defer std.os.DirFd.close_quiet(move dir)
+            std.os.fchmod(dir.raw_fd(), mode)?
+            return
+        },
+    }
+    let leaf = leaf_of(path)
+    let dir = open_below(target, parent_of(path))?
+    defer std.os.DirFd.close_quiet(move dir)
+    let old = unlock_dir(dir)?
+    defer relock_dir(dir, old)
+    match item {
+        .RemoveFile { .. } => dir.unlink_at(leaf, 0)?,
+        .RemoveDir { .. } => dir.unlink_at(leaf, std.os.AT_REMOVEDIR)?,
+        .MakeDir { mode, .. } => {
+            dir.mkdir_at_bytes(leaf, 448u32)?
+            let made = dir.open_dir_at_nofollow(leaf)?
+            defer std.os.DirFd.close_quiet(move made)
+            std.os.fchmod(made.raw_fd(), mode)?
+        },
+        .Restore { backup, .. } => stage.rename_at_bytes(backup, dir, leaf)?,
+        .SetMode { .. } => {},
+    }
+}
+
+// Undo as much as possible. True when every step back worked.
+priv fn roll_back(target: std.os.DirFd, stage: std.os.DirFd, undo: Vec<Undo>) -> bool needs { std.os.Libc } {
+    let clean = true
+    let i = undo.len()
+    while i > 0 {
+        i = i - 1
+        if (try undo_step(target, stage, undo[i])).is_err() { clean = false }
+    }
+    clean
+}
+
+priv fn os_failure(code: i32) -> ForkError { .Cow { error: classify(code) } }
+
+// Preflight, stage, apply. `target` is pinned for the whole splice.
+priv fn splice_into(base: std.os.DirFd, work: std.os.DirFd, target: std.os.DirFd, target_dir: str,
+    delta: ForkDelta, check: bool) -> SpliceReceipt
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { ForkError }
+{
+    let run = SpliceRun { check, names: 0, undo: Vec.new<Undo>(), receipt: SpliceReceipt { target_path: target_dir.clone() } }
+    if delta.is_empty() { return run.receipt }
+    let seen = Map.new<str, std.sys.Stat>()
+    if check {
+        let paths = try { find_conflicts(base, target, delta, mut seen)? }
+        catch { std.os.Errno { code } => fail os_failure(code) }
+        if !paths.is_empty() { fail .Conflict { paths } }
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed("bcow-splice")
+    let stage_name = "$SPLICE_PREFIX$pid-$nonce"
+    let old_root = try { unlock_dir(target)? } catch { std.os.Errno { code } => fail os_failure(code) }
+    let stage = match try {
+        target.mkdir_at_bytes(stage_name, 448u32)?
+        target.open_dir_at_nofollow(stage_name)?
+    } {
+        .Ok(dir) => move dir,
+        .Err(e) => {
+            relock_dir(target, old_root)
+            fail os_failure(e.code)
+        },
+    }
+    defer std.os.DirFd.close_quiet(move stage)
+    let failure: Option<ForkError> = .None
+    try { run_steps(work, target, stage, delta, seen, mut run)? }
+    catch {
+        std.os.Errno { code } => { failure = .Some(os_failure(code)) },
+        Diverged { path } => { failure = .Some(.Conflict { paths: [path.clone()] }) },
+    }
+    if failure is .Some(why) {
+        let clean = roll_back(target, stage, run.undo)
+        if clean { best_effort(try remove_locked_entry(target, stage_name)) }
+        relock_dir(target, old_root)
+        if !clean { fail .RollbackIncomplete { backup_dir: join_path(target_dir, stage_name) } }
+        fail why.clone()
+    }
+    // The splice is complete. A stage that cannot be removed does not undo it.
+    best_effort(try remove_locked_entry(target, stage_name))
+    let root_mode = old_root
+    for entry in delta.modified {
+        if entry.path == "." { root_mode = .Some(entry.mode) }
+    }
+    relock_dir(target, root_mode)
+    run.receipt
+}
+
+/// Apply a fork's changes to `target_dir`. With `check_conflicts`, every path in the
+/// delta must still match the base slot in the target, or the splice fails with
+/// `Conflict`, names the paths and changes nothing. Without it, the fork wins over
+/// changed files, but links in parent paths and file-for-directory swaps still fail.
+///
+/// Each file changes in one atomic rename. The whole splice is not one atomic step for
+/// readers, but any failure undoes the steps already made. The caller must keep the fork
+/// quiet during the splice. Nothing is synced to stable storage.
+pub fn splice_fork(base_slot: PoolSlot, fork_dir: str, target_dir: str, check_conflicts: bool) -> SpliceReceipt
+    needs { std.os.Libc, CowSys, std.sys.Fs } fails { ForkError }
+{
+    let delta = try { diff_fork(base_slot, fork_dir)? } catch { e => fail .Cow { error: e } }
+    if delta.unsupported > 0 { fail .Cow { error: .Unsupported } }
+    let base = try { directory(join_path(base_slot.path, "tree"))? } catch { std.os.Errno { code } => fail os_failure(code) }
+    defer std.os.DirFd.close_quiet(move base)
+    let fork_root = try { directory(fork_dir)? } catch { std.os.Errno { code } => fail os_failure(code) }
+    defer std.os.DirFd.close_quiet(move fork_root)
+    let target = try { directory(target_dir)? } catch { std.os.Errno { code } => fail os_failure(code) }
+    defer std.os.DirFd.close_quiet(move target)
+    try {
+        let slot = directory(base_slot.path)?
+        defer std.os.DirFd.close_quiet(move slot)
+        check_outside(slot, target)?
+        check_outside(fork_root, target)?
+    } catch { std.os.Errno { code } => fail os_failure(code) }
+    splice_into(base, fork_root, target, target_dir, delta, check_conflicts)?
+}

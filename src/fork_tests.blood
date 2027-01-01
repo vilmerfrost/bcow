@@ -1,0 +1,470 @@
+namespace bcow
+
+// A tree as plain facts, read through std only: path to kind, mode and content.
+priv fn snapshot(root: str) -> Map<str, str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out = Map.new<str, str>()
+    snapshot_into(root, "", mut out)?
+    out
+}
+
+priv fn snapshot_into(root: str, rel: str, mut out: Map<str, str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for entry in std.sys.Fs.list(if rel.is_empty() { root.clone() } else { "$root/$rel" })? {
+        let path = child_path(rel, entry.name)
+        let st = std.sys.Fs.lstat("$root/$path")?
+        let mode = st.mode & 511u16
+        match st.kind {
+            .Dir => {
+                let _ = out.insert(path.clone(), "dir $mode")
+                snapshot_into(root, path, mut out)?
+            },
+            .File => { let _ = out.insert(path.clone(), "file $mode ${std.sys.Fs.read_text("$root/$path")?}") },
+            .Symlink => { let _ = out.insert(path.clone(), "link ${std.sys.Fs.read_link("$root/$path")?}") },
+            .Other => { let _ = out.insert(path.clone(), "other") },
+        }
+    }
+}
+
+priv fn kind_word(fact: str) -> str { fact.split(" ")[0].clone() }
+
+priv fn sorted_keys(facts: Map<str, str>) -> Vec<str> {
+    let keys = Vec.new<str>()
+    for key in facts.keys_view() { keys.push(key.clone()) }
+    keys.sort()
+    keys
+}
+
+priv fn paths_of(entries: Vec<ForkEntry>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for entry in entries { out.push(entry.path.clone()) }
+    out.sort()
+    out
+}
+
+priv struct Expected { added: Vec<str>, modified: Vec<str>, deleted: Vec<str> }
+
+priv fn expected_delta(before: Map<str, str>, after: Map<str, str>) -> Expected {
+    let out = Expected { added: [], modified: [], deleted: [] }
+    for path in sorted_keys(before) {
+        let old = before.lookup(path) ?? ""
+        let now = after.lookup(path) ?? ""
+        if kind_word(old) != kind_word(now) {
+            out.deleted.push(path.clone())
+            if !now.is_empty() { out.added.push(path.clone()) }
+        } else if old != now { out.modified.push(path.clone()) }
+    }
+    for path in sorted_keys(after) { if !before.contains(path) { out.added.push(path.clone()) } }
+    out.added.sort()
+    out
+}
+
+// TempDir cannot remove read-only directories.
+priv fn wipe(path: str) needs { std.os.Libc, CowSys } fails { std.os.Errno } {
+    let dir = directory(path)?
+    defer std.os.DirFd.close_quiet(move dir)
+    for name in list_dir_names(dir)? { remove_locked_entry(dir, name)? }
+}
+
+priv fn base_source(src: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    for d in 0..3 {
+        std.sys.Fs.make_dir_all("$src/d$d/sub")?
+        for f in 0..4 {
+            std.sys.write_text("$src/d$d/f$f", "file $d $f")?
+            std.sys.write_text("$src/d$d/sub/g$f", "deep $d $f")?
+        }
+    }
+    std.sys.write_text("$src/top", "top level")?
+    std.sys.write_text("$src/run", "#!/bin/sh")?
+    chmod_path("$src/run", 493u32)?
+    chmod_path("$src/d2/sub", 365u32)?
+}
+
+priv fn pick(mut rng: std.rand.Rng, items: Vec<str>) -> str {
+    if items.is_empty() { "none" } else { items[rng.below(items.len())].clone() }
+}
+
+// One random change. Read-only directories make some of them fail, which is fine:
+// the snapshots decide afterwards what really happened.
+priv fn mutate(root: str, mut rng: std.rand.Rng, tag: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed } {
+    let facts = snapshot(root)?
+    let files = Vec.new<str>()
+    let dirs = Vec.new<str>()
+    for path in sorted_keys(facts) {
+        let kind = kind_word(facts.lookup(path) ?? "")
+        if kind == "file" { files.push(path.clone()) }
+        if kind == "dir" { dirs.push(path.clone()) }
+    }
+    let file = "$root/${pick(mut rng, files)}"
+    let dir = "$root/${pick(mut rng, dirs)}"
+    let modes = [384u32, 420u32, 493u32, 292u32, 256u32]
+    match rng.below(12) {
+        0 | 1 => { let _ = try std.sys.write_text("$dir/new-$tag", "made by $tag") },
+        2 => {
+            // Same size, other bytes, old times: only the content tells.
+            let text: Option<str> = try std.sys.Fs.read_text(file)
+            if text is .Some(old) && !old.is_empty() {
+                let st = std.sys.Fs.lstat(file)?
+                if (try overwrite_start(file, if old.starts_with("~") { "!" } else { "~" })).is_ok() {
+                    let _ = try std.sys.Fs.set_times(file, .Omit, .At { value: st.modified })
+                }
+            }
+        },
+        3 => { let _ = try std.sys.write_text(file, "rewritten by $tag") },
+        4 => { let _ = try std.sys.Fs.remove(file) },
+        5 => { let _ = try std.sys.Fs.remove_tree(dir) },
+        6 => { let _ = try std.sys.Fs.create_dir("$dir/dir-$tag") },
+        7 => { let _ = try chmod_path(file, modes[rng.below(5)]) },
+        8 => { let _ = try chmod_path(dir, if rng.below(2) == 0 { 365u32 } else { 448u32 }) },
+        9 => { let _ = try std.sys.Fs.rename(file, "$dir/moved-$tag") },
+        10 => {
+            // A file becomes a directory, or the other way round.
+            if (try std.sys.Fs.remove(file)).is_ok() {
+                let _ = try std.sys.Fs.create_dir(file)
+                let _ = try std.sys.write_text("$file/inside", "swap $tag")
+            }
+        },
+        _ => { let _ = try std.sys.Fs.symlink("../$tag", "$dir/link-$tag") },
+    }
+}
+
+priv fn overwrite_start(file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(file, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, 0, std.bytes.of_str(text))?
+}
+
+test "random edits give the exact delta and a byte-exact splice" (seed: u64) {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-prop")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        defer wipe(root)?
+        let rng = std.rand.seeded(seed * 7919 + 1)
+        base_source("$root/src")?
+        let spec = PoolSpec { pool_root: "$root/pool", cache_key: "p", max_entries: 2, ttl_ms: 60000 }
+        let slot = seed_slot(spec, "$root/src", "fp", 1000)?
+        let before = snapshot("${slot.path}/tree")?
+        for round in 0..6 {
+            let work = "$root/fork-$round"
+            let target = "$root/target-$round"
+            let _ = fork(slot, work)?
+            assert diff_fork(slot, work)?.is_empty()
+            let _ = acquire_checkout(spec, "fp", target, "$root/src", 1100)?
+            for k in 0..rng.below(14) { mutate(work, mut rng, "s$seed-r$round-$k")? }
+            let after = snapshot(work)?
+            let want = expected_delta(before, after)
+            let delta = diff_fork(slot, work)?
+            assert paths_of(delta.added) == want.added
+            assert paths_of(delta.modified) == want.modified
+            assert paths_of(delta.deleted) == want.deleted
+            assert delta.unsupported == 0
+
+            let done = splice_fork(slot, work, target, true)?
+            assert snapshot(target)? == after
+            assert done.added == delta.added.len() && done.modified == delta.modified.len()
+            assert done.deleted == delta.deleted.len() && done.dirs_retained == 0
+            assert snapshot("${slot.path}/tree")? == before
+            for name in names_in(target)? { assert !name.starts_with(SPLICE_PREFIX) }
+        }
+    }
+}
+
+// Every path that the fork touched and that the target no longer holds as the slot did.
+priv fn expected_conflicts(before: Map<str, str>, target: Map<str, str>, want: Expected) -> Set<str> {
+    let out = Set.new<str>()
+    let touched = Vec.new<str>()
+    for path in want.added { touched.push(path.clone()) }
+    for path in want.modified { touched.push(path.clone()) }
+    for path in want.deleted { touched.push(path.clone()) }
+    for path in touched {
+        if before.lookup(path) != target.lookup(path) { let _ = out.insert(path.clone()) }
+        let above = parent_of(path)
+        if !above.is_empty() && !want.added.contains(above) && kind_word(target.lookup(above) ?? "") != "dir" {
+            let _ = out.insert(path.clone())
+        }
+    }
+    for dir in want.deleted {
+        for path in target.keys_view() {
+            if path.starts_with("$dir/") && !before.contains(path) { let _ = out.insert(dir.clone()) }
+        }
+    }
+    out
+}
+
+test "a diverged target conflicts exactly when the fork touched the same paths" (seed: u64) {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-conflict")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        defer wipe(root)?
+        let rng = std.rand.seeded(seed * 104729 + 3)
+        base_source("$root/src")?
+        let spec = PoolSpec { pool_root: "$root/pool", cache_key: "p", max_entries: 2, ttl_ms: 60000 }
+        let slot = seed_slot(spec, "$root/src", "fp", 1000)?
+        let before = snapshot("${slot.path}/tree")?
+        for round in 0..8 {
+            let work = "$root/fork-$round"
+            let target = "$root/target-$round"
+            let _ = fork(slot, work)?
+            let _ = acquire_checkout(spec, "fp", target, "$root/src", 1100)?
+            for k in 0..1 + rng.below(5) { mutate(work, mut rng, "a$round-$k")? }
+            for k in 0..1 + rng.below(3) { mutate(target, mut rng, "b$round-$k")? }
+            let after = snapshot(work)?
+            let diverged = snapshot(target)?
+            let want = expected_delta(before, after)
+            let clash = expected_conflicts(before, diverged, want)
+            match try splice_fork(slot, work, target, true) {
+                .Ok(_) => {
+                    assert clash.len() == 0
+                    // The fork's paths come from the fork. Everything else stays as the target had it.
+                    let result = snapshot(target)?
+                    for path in sorted_keys(result) {
+                        let touched = want.added.contains(path) || want.modified.contains(path)
+                        assert result.lookup(path) == if touched { after.lookup(path) } else { diverged.lookup(path) }
+                    }
+                    for path in want.deleted { assert result.lookup(path) == after.lookup(path) }
+                },
+                .Err(.Conflict { paths }) => {
+                    assert !paths.is_empty()
+                    for path in paths { assert clash.contains(path) }
+                    assert snapshot(target)? == diverged
+                },
+                .Err(other) => {
+                    std.sys.Stdio.eprintln("unexpected: $other")
+                    assert false
+                },
+            }
+        }
+    }
+}
+
+test "a fork is isolated, quick and refused outside the rules" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-fork")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        defer wipe(root)?
+        base_source("$root/src")?
+        let spec = PoolSpec { pool_root: "$root/pool", cache_key: "p", max_entries: 2, ttl_ms: 1 }
+        let slot = seed_slot(spec, "$root/src", "fp", 1000)?
+        let best = std.i64.MAX
+        for i in 0..12 {
+            let timer = std.time.Timer.start()
+            let got = fork(slot, "$root/quick-$i")?
+            let took = timer.elapsed_ns().to_i64()
+            if took < best { best = took }
+            assert got.hit_pool && got.isolated && got.slot_id == slot.slot_id && got.files_cloned == 26
+        }
+        std.sys.Stdio.eprintln("fork of 26 files: best ${best / 1000} us")
+        std.sys.write_text("$root/quick-0/top", "changed")?
+        assert std.sys.Fs.read_text("$root/quick-1/top")? == "top level"
+        assert std.sys.Fs.read_text("${slot.path}/tree/top")? == "top level"
+
+        assert (try fork(slot, "$root/quick-0")) is .Err(CowError.AlreadyExists)
+        assert (try fork(slot, "${slot.path}/inside")) is .Err(CowError.InvalidPath)
+        let wrong = PoolSlot { fingerprint: "other", ..slot.clone() }
+        assert (try fork(wrong, "$root/no")) is .Err(CowError.InvalidPath)
+        let escape = PoolSlot { slot_id: "..", ..slot.clone() }
+        assert (try fork(escape, "$root/no")) is .Err(CowError.InvalidPath)
+
+        // discard_fork takes forks only. A project, a link or a moved fork stays.
+        assert (try discard_fork("$root/src")) is .Err(CowError.InvalidPath)
+        std.sys.Fs.symlink("quick-1", "$root/alias")?
+        assert (try discard_fork("$root/alias")) is .Err(CowError.Symlink)
+        std.sys.Fs.remove_tree("$root/quick-2/d0")?
+        std.sys.Fs.rename("$root/quick-2", "$root/elsewhere")?
+        assert (try discard_fork("$root/elsewhere")) is .Err(CowError.InvalidPath)
+        for i in 0..12 { if i != 2 { discard_fork("$root/quick-$i")? } }
+        assert (try discard_fork("$root/quick-0")) is .Err(CowError.NotFound)
+
+        let _ = prune_pool(PoolSpec { max_entries: 0, ..spec.clone() }, 1000)?
+        assert (try fork(slot, "$root/no")) is .Err(CowError.NotFound)
+        assert !std.sys.Fs.exists("$root/no")?
+    }
+}
+
+test "a diff sees through restored times and moved directories" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-sneaky")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        for side in ["left", "right"] {
+            std.sys.Fs.make_dir_all("$root/src/$side")?
+            std.sys.write_text("$root/src/$side/file", if side == "left" { "AAAA" } else { "BBBB" })?
+        }
+        let spec = PoolSpec { pool_root: "$root/pool", cache_key: "p", max_entries: 2, ttl_ms: 60000 }
+        let slot = seed_slot(spec, "$root/src", "fp", 1000)?
+        // Swap two directories. No file inside changes its size or any of its times.
+        let _ = fork(slot, "$root/swap")?
+        std.sys.Fs.rename("$root/swap/left", "$root/swap/spare")?
+        std.sys.Fs.rename("$root/swap/right", "$root/swap/left")?
+        std.sys.Fs.rename("$root/swap/spare", "$root/swap/right")?
+        let swapped = diff_fork(slot, "$root/swap")?
+        assert paths_of(swapped.modified) == ["left/file", "right/file"]
+        assert swapped.modified[0].content_changed && swapped.added.is_empty() && swapped.deleted.is_empty()
+
+        // Same size, same mtime.
+        let _ = fork(slot, "$root/sly")?
+        let st = std.sys.Fs.lstat("$root/sly/left/file")?
+        overwrite_start("$root/sly/left/file", "ZZZZ")?
+        std.sys.Fs.set_times("$root/sly/left/file", .Omit, .At { value: st.modified })?
+        assert paths_of(diff_fork(slot, "$root/sly")?.modified) == ["left/file"]
+
+        // A mode change alone, and a rewrite with the same bytes.
+        let _ = fork(slot, "$root/mode")?
+        chmod_path("$root/mode/left/file", 256u32)?
+        std.sys.write_text("$root/mode/right/file", "BBBB")?
+        let _ = chmod_path("$root/mode/right/file", 420u32)?
+        let _ = chmod_path("$root/mode", 448u32)?
+        let modes = diff_fork(slot, "$root/mode")?
+        assert paths_of(modes.modified).contains("left/file")
+        for entry in modes.modified { assert !entry.content_changed }
+
+        // The manifest only saves time. Without it the answer is the same.
+        let parent = directory(root)?
+        defer std.os.DirFd.close_quiet(move parent)
+        parent.unlink_at(fork_manifest_name("sly"), 0)?
+        assert paths_of(diff_fork(slot, "$root/sly")?.modified) == ["left/file"]
+        // A lease on a fork is not a change.
+        let _ = fork(slot, "$root/leased")?
+        let _ = lease_checkout("$root/leased", 5)?
+        assert diff_fork(slot, "$root/leased")?.is_empty()
+    }
+}
+
+test "a splice that fails in the middle restores the target" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-rollback")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        defer wipe(root)?
+        base_source("$root/src")?
+        let spec = PoolSpec { pool_root: "$root/pool", cache_key: "p", max_entries: 2, ttl_ms: 60000 }
+        let slot = seed_slot(spec, "$root/src", "fp", 1000)?
+        let _ = fork(slot, "$root/work")?
+        let _ = acquire_checkout(spec, "fp", "$root/target", "$root/src", 1100)?
+        // Deletions, additions, edits and modes all happen before the last file fails.
+        std.sys.Fs.remove_tree("$root/work/d0")?
+        std.sys.Fs.make_dir_all("$root/work/fresh/er")?
+        std.sys.write_text("$root/work/fresh/er/x", "new")?
+        chmod_path("$root/work/d2/sub", 448u32)?
+        std.sys.write_text("$root/work/d2/sub/g0", "edited in a read-only directory")?
+        std.sys.Fs.remove("$root/work/d2/sub/g1")?
+        chmod_path("$root/work/d2/sub", 365u32)?
+        std.sys.write_text("$root/work/top", "unreadable later")?
+        chmod_path("$root/work/top", 0u32)?
+        let intact = snapshot("$root/target")?
+        let inode = std.sys.Fs.lstat("$root/target/d2/sub/g0")?.file_id()
+        chmod_path("$root/target", 365u32)?
+        for check in [true, false] {
+            let refused = try splice_fork(slot, "$root/work", "$root/target", check)
+            assert refused == .Err(ForkError.Cow { error: .Io { code: std.os.EACCES } })
+            assert snapshot("$root/target")? == intact
+            assert std.sys.Fs.lstat("$root/target/d2/sub/g0")?.file_id() == inode
+            assert (std.sys.Fs.lstat("$root/target")?.mode & 511u16) == 365u16
+        }
+        // With the file readable again, the same splice goes through.
+        let held = directory("$root/work")?
+        defer std.os.DirFd.close_quiet(move held)
+        let _ = CowSys.chmod_at(held.raw_fd(), c"top", 420u32)?
+        let _ = splice_fork(slot, "$root/work", "$root/target", true)?
+        assert snapshot("$root/target")? == snapshot("$root/work")?
+
+        // The root's own mode travels like any other, also to a read-only one.
+        let _ = fork(slot, "$root/sealed")?
+        chmod_path("$root/sealed", 365u32)?
+        let _ = acquire_checkout(spec, "fp", "$root/other", "$root/src", 1100)?
+        let moded = splice_fork(slot, "$root/sealed", "$root/other", true)?
+        assert moded.modified == 1
+        assert (std.sys.Fs.lstat("$root/other")?.mode & 511u16) == 365u16
+        assert (try splice_fork(slot, "$root/sealed", "$root/other", true)) is .Err(.Conflict { .. })
+        discard_fork("$root/sealed")?
+    }
+}
+
+test "without checks the fork wins but foreign files and links stay safe" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-force")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        defer wipe(root)?
+        base_source("$root/src")?
+        let spec = PoolSpec { pool_root: "$root/pool", cache_key: "p", max_entries: 2, ttl_ms: 60000 }
+        let slot = seed_slot(spec, "$root/src", "fp", 1000)?
+        let _ = fork(slot, "$root/work")?
+        std.sys.write_text("$root/work/top", "from the fork")?
+        std.sys.Fs.remove_tree("$root/work/d0")?
+        std.sys.write_text("$root/work/d1/added", "fresh")?
+        let _ = acquire_checkout(spec, "fp", "$root/target", "$root/src", 1100)?
+        std.sys.write_text("$root/target/top", "from someone else")?
+        std.sys.write_text("$root/target/d0/foreign", "not in the slot")?
+        std.sys.Fs.remove_tree("$root/target/d1")?
+
+        let .Err(.Conflict { paths }) = try splice_fork(slot, "$root/work", "$root/target", true) else { assert false; return }
+        assert paths == ["d0", "d1/added", "top"]
+        assert std.sys.Fs.read_text("$root/target/top")? == "from someone else"
+
+        let done = splice_fork(slot, "$root/work", "$root/target", false)?
+        assert done.dirs_retained == 1
+        assert std.sys.Fs.read_text("$root/target/top")? == "from the fork"
+        assert std.sys.Fs.read_text("$root/target/d1/added")? == "fresh"
+        assert names_in("$root/target/d0")? == ["foreign"]
+
+        // A link in place of a directory is never followed, checked or not.
+        let _ = acquire_checkout(spec, "fp", "$root/linked", "$root/src", 1100)?
+        std.sys.Fs.make_dir_all("$root/outside")?
+        std.sys.Fs.remove_tree("$root/linked/d1")?
+        std.sys.Fs.symlink("$root/outside", "$root/linked/d1")?
+        let held = snapshot("$root/linked")?
+        for check in [true, false] {
+            assert (try splice_fork(slot, "$root/work", "$root/linked", check)) is .Err(.Conflict { .. })
+            assert snapshot("$root/linked")? == held
+        }
+        assert names_in("$root/outside")?.is_empty()
+        // The slot and the fork are no targets.
+        assert (try splice_fork(slot, "$root/work", "${slot.path}/tree", true)) is .Err(.Cow { .. })
+        assert (try splice_fork(slot, "$root/work", "$root/work/d1", true)) is .Err(.Cow { .. })
+    }
+}
+
+test "hard links in the target do not look like a conflict" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-hard")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.write_text("$root/src/a", "same")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$root/src/a"), std.path.OsPath.from_str("$root/src/b"))?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$root/src/a"), std.path.OsPath.from_str("$root/src/c"))?
+        let spec = PoolSpec { pool_root: "$root/pool", cache_key: "p", max_entries: 2, ttl_ms: 60000 }
+        let slot = seed_slot(spec, "$root/src", "fp", 1000)?
+        let _ = fork(slot, "$root/work")?
+        std.sys.write_text("$root/work/a", "one")?
+        std.sys.write_text("$root/work/b", "two")?
+        std.sys.Fs.remove("$root/work/c")?
+        // The target is the linked source itself.
+        let done = splice_fork(slot, "$root/work", "$root/src", true)?
+        assert done.modified == 2 && done.deleted == 1
+        assert std.sys.Fs.read_text("$root/src/a")? == "one" && std.sys.Fs.read_text("$root/src/b")? == "two"
+    }
+}
+
+@target(os: "linux")
+test "a fork with an unrepresentable name is refused by splice but can be discarded" {
+    provide { std.sys.Host, std.os.Libc, CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcow-raw")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.write_text("$root/src/a", "a")?
+        let spec = PoolSpec { pool_root: "$root/pool", cache_key: "p", max_entries: 2, ttl_ms: 60000 }
+        let slot = seed_slot(spec, "$root/src", "fp", 1000)?
+        let _ = fork(slot, "$root/work")?
+        let dir = directory("$root/work")?
+        defer std.os.DirFd.close_quiet(move dir)
+        dir.mkdir_at_bytes([255u8], 448u32)?
+        assert diff_fork(slot, "$root/work")?.unsupported == 1
+        assert (try splice_fork(slot, "$root/work", "$root/src", true)) is .Err(.Cow { error: .Unsupported })
+        discard_fork("$root/work")?
+        assert !std.sys.Fs.exists("$root/work")?
+    }
+}

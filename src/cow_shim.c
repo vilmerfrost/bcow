@@ -6,6 +6,21 @@
 #endif
 
 #include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+
+// Change one entry's permission bits without following a link.
+int bcow_chmod_at(int parent, const char *name, unsigned int mode) {
+    return fchmodat(parent, name, (mode_t)mode, AT_SYMLINK_NOFOLLOW);
+}
+
+// Signal 0 only asks whether the process exists. EPERM means that it does.
+int bcow_pid_alive(int pid) {
+    if (pid <= 0) return 0;
+    return kill((pid_t)pid, 0) == 0 || errno != ESRCH;
+}
 
 #ifdef __APPLE__
 #include <stdio.h>

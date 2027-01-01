@@ -10,6 +10,8 @@ priv const SLOT_PREFIX: str = "slot-"
 priv const STAGE_PREFIX: str = ".stage-"
 priv const TRASH_PREFIX: str = ".trash-"
 priv const ACQ_STAGE_PREFIX: str = ".bcow-acq-"
+// The sub-second part of the modification time on a published empty tree.
+priv const PUBLISHED_EMPTY_NS: i64 = 987013579
 
 /// Configuration for a prewarmed copy-on-write snapshot pool.
 @derive(Eq, Show, std.Json)
@@ -30,7 +32,20 @@ pub struct PoolSlot {
     pub path: str,
 }
 
-/// Result of acquiring a checkout from a pool or cloning a cache tree.
+/// How a tree reached its destination. `AcquireReceipt.cow_method` holds the same answer as text.
+@derive(Copy, Eq, Show, std.Json)
+pub enum CowMethod { Clonefile, Ficlone, ByteCopy }
+
+/// The stable text form: `clonefile`, `ficlone` or `copy`.
+pub fn CowMethod.label(method: CowMethod) -> str {
+    match method {
+        .Clonefile => "clonefile",
+        .Ficlone => "ficlone",
+        .ByteCopy => "copy",
+    }
+}
+
+/// Result of acquiring a checkout from a pool, forking a slot or cloning a cache tree.
 @derive(Eq, Show, std.Json)
 pub struct AcquireReceipt {
     pub dest_path: str,
@@ -39,6 +54,10 @@ pub struct AcquireReceipt {
     pub slot_id: str,
     pub isolated: bool,
     pub files_cloned: u64,
+    /// Typed form of `cow_method`.
+    pub method: CowMethod,
+    /// The errno that forced the first byte copy. `.None` when no file was copied by bytes.
+    pub fallback_errno: Option<i32> = .None,
 }
 
 /// Pool slot counts returned by `inspect_pool` and `prune_pool`.
@@ -163,21 +182,17 @@ priv fn ensure_step(move dir: std.os.DirFd, part: str) -> std.os.DirFd
     match try dir.open_dir_at_nofollow(part) {
         .Ok(next) => move next,
         .Err(e) => {
-            if e.code != std.os.ENOENT {
-                if e.code == std.os.ENOTDIR {
-                    if (try metadata(dir, part)) is .Ok(st) && st.kind == .Symlink {
-                        fail std.os.Errno { code: std.os.ELOOP }
-                    }
-                }
-                fail e
-            }
+            if e.code != std.os.ENOENT { fail link_errno(dir, part, e) }
             match try dir.mkdir_at_bytes(part, 493u32) {
                 .Ok(_) => {},
                 .Err(me) => {
                     if me.code != std.os.EEXIST { fail me }
                 },
             }
-            dir.open_dir_at_nofollow(part)?
+            match try dir.open_dir_at_nofollow(part) {
+                .Ok(made) => move made,
+                .Err(oe) => fail link_errno(dir, part, oe),
+            }
         },
     }
 }
@@ -206,23 +221,20 @@ priv fn compute_integrity_tag(slot_id: str, cache_key: str, fingerprint: str,
     std.enc.hex_32(std.hash.blake3(raw.view_of()))
 }
 
-priv fn native_method_name() -> str {
-    if std.os.target() is .MacOs { "clonefile" } else { "ficlone" }
+priv fn native_method() -> CowMethod {
+    if std.os.target() is .MacOs { .Clonefile } else { .Ficlone }
 }
 
-priv fn cow_method_for_walk(stats: CloneResult, probe_dir: str) -> str
+priv fn cow_method_for_walk(stats: CloneResult, probe_dir: str) -> CowMethod
     needs { std.os.Libc, CowSys, std.sys.Fs }
 {
-    if stats.files_cloned_cow > 0 && stats.files_copied_fallback == 0 {
-        return native_method_name()
-    }
-    if stats.files_copied_fallback > 0 {
-        return "copy"
-    }
-    if probe_cow_support(probe_dir) { native_method_name() } else { "copy" }
+    if stats.files_copied_fallback > 0 { return .ByteCopy }
+    if stats.files_cloned_cow > 0 || probe_cow_support(probe_dir) { native_method() } else { .ByteCopy }
 }
 
-priv fn list_dir_names(dir: std.os.DirFd) -> Vec<str> needs { std.os.Libc } fails { std.os.Errno } {
+priv fn list_dir_names(borrowed: std.os.DirFd) -> Vec<str> needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = reopen(borrowed)?
+    defer std.os.DirFd.close_quiet(move dir)
     let cursor = std.os.DirCursor.new()
     let buffer = std.bytes.Bytes.new()
     let names = Vec.new<str>()
@@ -305,32 +317,41 @@ priv fn inspect_slot_entry(key_dir: std.os.DirFd, name: str, spec: PoolSpec, now
     }
 }
 
+// Names stay raw bytes here, because a checkout can hold names outside UTF-8.
 priv fn remove_dir_contents(dir: std.os.DirFd) needs { std.os.Libc } fails { std.os.Errno } {
     std.os.fchmod(dir.raw_fd(), 448u32)?
-    let cursor = std.os.DirCursor.new()
-    let buffer = std.bytes.Bytes.new()
-    let dirs = Vec.new<str>()
-    let others = Vec.new<str>()
-    loop {
-        let .Some(entry) = cursor.next(dir, mut buffer, 16384)? else { break }
-        let raw = buffer.view_range(entry.name_off, entry.name_off + entry.name_len)
-        let .Ok(name) = try std.text.from_utf8_slice(raw) else { continue }
-        match entry_kind(dir, name, entry.dtype)? {
-            .Dir => dirs.push(move name),
-            .File | .Symlink | .Other => others.push(move name),
+    for entry in raw_entries(dir)? {
+        if !entry.is_dir {
+            dir.unlink_at_bytes(entry.name, 0)?
+            continue
         }
-    }
-    for name in others {
-        dir.unlink_at(name, 0)?
-    }
-    for name in dirs {
-        let child = dir.open_dir_at_nofollow(name)?
+        let child = dir.open_dir_at_nofollow_bytes(entry.name)?
         {
             defer std.os.DirFd.close_quiet(move child)
             remove_dir_contents(child)?
         }
-        dir.unlink_at(name, std.os.AT_REMOVEDIR)?
+        dir.unlink_at_bytes(entry.name, std.os.AT_REMOVEDIR)?
     }
+}
+
+priv struct RawEntry { name: Vec<u8>, is_dir: bool }
+
+priv fn raw_entries(borrowed: std.os.DirFd) -> Vec<RawEntry> needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = reopen(borrowed)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let cursor = std.os.DirCursor.new()
+    let buffer = std.bytes.Bytes.new()
+    let out = Vec.new<RawEntry>()
+    loop {
+        let .Some(entry) = cursor.next(dir, mut buffer, 16384)? else { break }
+        let name = buffer.view_range(entry.name_off, entry.name_off + entry.name_len).to_vec()
+        // dtype 0 is DT_UNKNOWN and 4 is DT_DIR.
+        let is_dir = if entry.dtype == 0u8 {
+            std.sys.stat_meta(dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?).kind == .Dir
+        } else { entry.dtype == 4u8 }
+        out.push(RawEntry { name: move name, is_dir })
+    }
+    out
 }
 
 priv fn remove_entry_at(parent: std.os.DirFd, name: str) needs { std.os.Libc } fails { std.os.Errno } {
@@ -368,63 +389,138 @@ priv fn prune_pool_entry(key_dir: std.os.DirFd, name: str) -> bool
     true
 }
 
-priv fn is_dir_empty(dir: std.os.DirFd) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+priv fn is_dir_empty(borrowed: std.os.DirFd) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = reopen(borrowed)?
+    defer std.os.DirFd.close_quiet(move dir)
     let cursor = std.os.DirCursor.new()
     let buffer = std.bytes.Bytes.new()
     let entry = cursor.next(dir, mut buffer, 4096)?
     entry.is_none()
 }
 
-priv fn check_dest_available(dest_parent: std.os.DirFd, leaf: str)
+// An empty directory at the destination may be replaced, unless it is the empty
+// result of an earlier publication. It comes back open, so its inode number
+// cannot be reused before publication checks it again.
+priv fn check_dest_available(dest_parent: std.os.DirFd, leaf: str) -> Option<std.os.DirFd>
     needs { std.os.Libc } fails { CowError }
 {
     match try metadata(dest_parent, leaf) {
         .Ok(st) => {
             if st.kind != .Dir { fail .AlreadyExists }
             let existing = try { dest_parent.open_dir_at_nofollow(leaf)? }
-            catch { std.os.Errno { code } => fail classify(code) }
-            defer std.os.DirFd.close_quiet(move existing)
-            let empty = try { is_dir_empty(existing)? }
-            catch { std.os.Errno { code } => fail classify(code) }
-            if !empty { fail .AlreadyExists }
+            catch { std.os.Errno { code } => fail replaced_error(code) }
+            errdefer std.os.DirFd.close_quiet(move existing)
+            let free = try { is_dir_empty(existing)? && !is_published_empty(metadata(existing, ".")?) }
+            catch { std.os.Errno { code } => fail replaced_error(code) }
+            if !free { fail .AlreadyExists }
+            .Some(move existing)
         },
         .Err(e) => {
             if e.code != std.os.ENOENT { fail classify(e.code) }
+            .None
         },
     }
 }
 
-priv fn publish_staged_dir(dest_parent: std.os.DirFd, stage_name: str, leaf: str)
+// The destination was there a moment ago. If it is gone now, another caller replaced it.
+priv fn replaced_error(code: i32) -> CowError {
+    if code == std.os.ENOENT { .AlreadyExists } else { classify(code) }
+}
+
+priv fn is_published_empty(st: std.sys.Stat) -> bool {
+    st.modified.ns > 0 && st.modified.ns % 1000000000 == PUBLISHED_EMPTY_NS
+}
+
+// A published tree without entries looks like an empty directory that anyone may
+// replace. Its modification time tells it apart until someone changes the directory.
+priv fn stamp_if_empty(dest_parent: std.os.DirFd, stage_name: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let stage = dest_parent.open_dir_at_nofollow(stage_name)?
+    defer std.os.DirFd.close_quiet(move stage)
+    if !is_dir_empty(stage)? { return }
+    let sec = metadata(stage, ".")?.changed.ns / 1000000000
+    std.os.futimens(stage.raw_fd(), std.os.FileTimes {
+        access: std.os.Timespec { sec: 0, nsec: std.os.UTIME_OMIT },
+        modified: std.os.Timespec { sec, nsec: PUBLISHED_EMPTY_NS },
+    })?
+}
+
+priv fn close_pin(move pin: Option<std.os.DirFd>) needs { std.os.Libc } {
+    if move pin is .Some(dir) { std.os.DirFd.close_quiet(move dir) }
+}
+
+// Exactly one caller publishes to a destination. `empty` is the empty directory
+// that check_dest_available saw there, and only that inode may be replaced.
+priv fn publish_staged_dir(dest_parent: std.os.DirFd, stage_name: str, leaf: str, empty: Option<std.os.DirFd>)
     needs { std.os.Libc, CowSys } fails { CowError }
 {
     let published = try {
+        stamp_if_empty(dest_parent, stage_name)?
         provide { std.mem.Arena } {
-            let _ = CowSys.publish(dest_parent.raw_fd(), c_name(stage_name)?, c_name(leaf)?)?
+            CowSys.publish(dest_parent.raw_fd(), c_name(stage_name)?, c_name(leaf)?)?
         }
-        true
+    }
+    let .Err(refusal) = published else { return }
+    let no_exclusive_rename = refusal.code == std.os.ENOSYS || refusal.code == std.os.EINVAL ||
+        refusal.code == std.os.ENOTSUP
+    if refusal.code != std.os.EEXIST && !no_exclusive_rename { fail classify(refusal.code) }
+    try {
+        if empty is .Some(pin) {
+            replace_empty_dir(dest_parent, stage_name, leaf, pin)?
+        } else if no_exclusive_rename {
+            publish_over_placeholder(dest_parent, stage_name, leaf)?
+        } else {
+            fail refusal
+        }
     } catch {
         std.os.Errno { code } => {
-            if code != std.os.EEXIST && code != std.os.ENOSYS &&
-                code != std.os.EINVAL && code != std.os.ENOTSUP
+            if code == std.os.EEXIST || code == std.os.ENOTEMPTY || code == std.os.ENOTDIR ||
+                code == std.os.EAGAIN
             {
-                fail classify(code)
-            }
-            false
-        },
-    }
-    if published { return }
-    // Handle an existing empty destination directory (or missing no-replace rename).
-    // POSIX renameat of a directory fails atomically with ENOTDIR / ENOTEMPTY / EEXIST
-    // if target is a file, symlink, or non-empty directory.
-    try { dest_parent.rename_at_bytes(stage_name, dest_parent, leaf)? }
-    catch {
-        std.os.Errno { code } => {
-            if code == std.os.EEXIST || code == std.os.ENOTEMPTY || code == std.os.ENOTDIR {
                 fail .AlreadyExists
             }
             fail classify(code)
         },
     }
+}
+
+// Callers that saw the same empty directory race for its lock. The winner
+// renames over that inode. Everyone else finds the lock held or a new inode.
+// A rename over a directory that has gained entries fails with ENOTEMPTY.
+priv fn replace_empty_dir(dest_parent: std.os.DirFd, stage_name: str, leaf: str, pin: std.os.DirFd)
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    lock_dir(pin)?
+    // A replaced directory has no links left, and Linux may refuse to look inside it.
+    let .Ok(mine) = try metadata(pin, ".") else { fail std.os.Errno { code: std.os.EEXIST } }
+    if metadata(dest_parent, leaf)?.file_id() != mine.file_id() {
+        fail std.os.Errno { code: std.os.EEXIST }
+    }
+    dest_parent.rename_at_bytes(stage_name, dest_parent, leaf)?
+}
+
+// Without a no-replace rename, an exclusive mkdir reserves the name first.
+priv fn publish_over_placeholder(dest_parent: std.os.DirFd, stage_name: str, leaf: str)
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    dest_parent.mkdir_at_bytes(leaf, 448u32)?
+    let pin = dest_parent.open_dir_at_nofollow(leaf)?
+    defer std.os.DirFd.close_quiet(move pin)
+    match try replace_empty_dir(dest_parent, stage_name, leaf, pin) {
+        .Ok(_) => {},
+        .Err(e) => {
+            if (try metadata(dest_parent, leaf)) is .Ok(now) && (try metadata(pin, ".")) is .Ok(mine) &&
+                now.file_id() == mine.file_id()
+            {
+                best_effort(try dest_parent.unlink_at(leaf, std.os.AT_REMOVEDIR))
+            }
+            fail e
+        },
+    }
+}
+
+// Take the directory's advisory lock without waiting. Closing the descriptor releases it.
+priv fn lock_dir(dir: std.os.DirFd) needs { std.os.Libc } fails { std.os.Errno } {
+    let _ = std.os.Libc.flock(dir.raw_fd(), std.os.flock_flags(.ExclusiveNonBlocking))?
 }
 
 priv fn verify_dir_isolated_and_count(src: std.os.DirFd, dst: std.os.DirFd, mut file_count: u64) -> bool
@@ -501,7 +597,8 @@ priv fn cleanup_staged_dir(parent: std.os.DirFd, name: str) needs { std.os.Libc 
 }
 
 priv fn acquire_from_slot(spec: PoolSpec, slot: ValidSlot, dest_dir: str,
-    dest_parent: std.os.DirFd, dest_parts: Path, now_ms: u64) -> Option<AcquireReceipt>
+    dest_parent: std.os.DirFd, dest_parts: Path, empty: Option<std.os.DirFd>, marker: str,
+    now_ms: u64, before_publish: str -> Option<CowError>) -> Option<AcquireReceipt>
     needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
 {
     let key_path = key_dir_path(spec)
@@ -528,40 +625,50 @@ priv fn acquire_from_slot(spec: PoolSpec, slot: ValidSlot, dest_dir: str,
     }
     let probe_dir = if dest_parts.parent.is_empty() { "." } else { dest_parts.parent }
     let method = match outcome {
-        .Native => "clonefile",
+        .Native => CowMethod.Clonefile,
         .Walked(stats) => cow_method_for_walk(stats, probe_dir),
     }
-    publish_staged_dir(dest_parent, stage_name, dest_parts.leaf)?
+    mark_stage(dest_parent, stage_name, marker)?
+    if before_publish(stage_name) is .Some(refusal) { fail refusal }
+    publish_staged_dir(dest_parent, stage_name, dest_parts.leaf, empty)?
     .Some(AcquireReceipt {
         dest_path: dest_dir.clone(),
         hit_pool: true,
-        cow_method: method,
+        cow_method: method.label(),
         slot_id: slot.slot_id.clone(),
         isolated: true,
         files_cloned: actual_files,
+        method,
+        fallback_errno: match outcome {
+            .Native => .None,
+            .Walked(stats) => stats.fallback_errno,
+        },
     })
 }
 
 priv fn clone_tree_staged_into_dest(src_dir: str, dest_dir: str,
-    dest_parent: std.os.DirFd, dest_parts: Path) -> AcquireReceipt
+    dest_parent: std.os.DirFd, dest_parts: Path, empty: Option<std.os.DirFd>, marker: str) -> AcquireReceipt
     needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
 {
     let (pid, nonce) = std.sys.Fs.temp_seed("bcow-acq")
     let stage_name = "$ACQ_STAGE_PREFIX$pid-$nonce"
     let stage_path = join_parent_leaf(dest_parts.parent, stage_name)
     errdefer { let _ = try remove_entry_at(dest_parent, stage_name) }
-    let stats = clone_tree(src_dir, stage_path, [], true)?
+    let stats = clone_tree_where(src_dir, stage_path, true) { rel, is_dir => is_dir || !is_lease_marker(rel) }?
     let (isolated, actual_files) = verify_tree_isolated_and_count(src_dir, stage_path)
     let probe_dir = if dest_parts.parent.is_empty() { "." } else { dest_parts.parent }
     let method = cow_method_for_walk(stats, probe_dir)
-    publish_staged_dir(dest_parent, stage_name, dest_parts.leaf)?
+    mark_stage(dest_parent, stage_name, marker)?
+    publish_staged_dir(dest_parent, stage_name, dest_parts.leaf, empty)?
     AcquireReceipt {
         dest_path: dest_dir.clone(),
         hit_pool: false,
-        cow_method: method,
+        cow_method: method.label(),
         slot_id: "",
         isolated,
         files_cloned: actual_files,
+        method,
+        fallback_errno: stats.fallback_errno,
     }
 }
 
@@ -613,7 +720,8 @@ pub fn seed_slot(spec: PoolSpec, source_dir: str, fingerprint: str, now_ms: u64)
     errdefer { let _ = try remove_entry_at(key_dir, stage_name) }
     let stage_path = join_path(key_path, stage_name)
     let tree_path = join_path(stage_path, "tree")
-    let cloned = clone_tree(source_dir, tree_path, [], true)?
+    // A lease marker belongs to one checkout and must not reach its clones.
+    let cloned = clone_tree_where(source_dir, tree_path, true) { rel, is_dir => is_dir || !is_lease_marker(rel) }?
     let file_count = cloned.files_cloned_cow + cloned.files_copied_fallback
     let tag = compute_integrity_tag(
         slot_id,
@@ -663,6 +771,14 @@ pub fn acquire_checkout(spec: PoolSpec, fingerprint: str, dest_dir: str,
     fallback_source_dir: str, now_ms: u64) -> AcquireReceipt
     needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
 {
+    acquire_marked(spec, fingerprint, dest_dir, fallback_source_dir, now_ms, "")?
+}
+
+// A nonempty `marker` names the lease file that appears together with the checkout.
+priv fn acquire_marked(spec: PoolSpec, fingerprint: str, dest_dir: str,
+    fallback_source_dir: str, now_ms: u64, marker: str) -> AcquireReceipt
+    needs { std.os.Libc, CowSys, std.sys.Fs, std.tasks.Tasks } fails { CowError }
+{
     validate_spec(spec)?
     validate_fingerprint(fingerprint)?
     validate_dir_path(dest_dir)?
@@ -671,7 +787,8 @@ pub fn acquire_checkout(spec: PoolSpec, fingerprint: str, dest_dir: str,
     let dest_parent = try { directory(dest_parts.parent)? }
     catch { std.os.Errno { code } => fail classify(code) }
     defer std.os.DirFd.close_quiet(move dest_parent)
-    check_dest_available(dest_parent, dest_parts.leaf)?
+    let empty = check_dest_available(dest_parent, dest_parts.leaf)?
+    defer close_pin(move empty)
     let chosen: Option<ValidSlot> = .None
     if open_key_dir_optional(spec)? is .Some(key_dir) {
         defer std.os.DirFd.close_quiet(move key_dir)
@@ -693,12 +810,11 @@ pub fn acquire_checkout(spec: PoolSpec, fingerprint: str, dest_dir: str,
         }
     }
     if chosen is .Some(slot) {
-        if acquire_from_slot(spec, slot, dest_dir, dest_parent, dest_parts, now_ms)? is .Some(receipt) {
-            return receipt
-        }
+        let made = acquire_from_slot(spec, slot, dest_dir, dest_parent, dest_parts, empty, marker, now_ms) { _ => .None }?
+        if made is .Some(receipt) { return receipt }
     }
     validate_dir_path(fallback_source_dir)?
-    clone_tree_staged_into_dest(fallback_source_dir, dest_dir, dest_parent, dest_parts)?
+    clone_tree_staged_into_dest(fallback_source_dir, dest_dir, dest_parent, dest_parts, empty, marker)?
 }
 
 /// Clone a build cache or compatible environment tree with verified write isolation
@@ -713,8 +829,9 @@ pub fn clone_cache_isolated(src_cache_dir: str, dest_cache_dir: str) -> AcquireR
     let dest_parent = try { directory(dest_parts.parent)? }
     catch { std.os.Errno { code } => fail classify(code) }
     defer std.os.DirFd.close_quiet(move dest_parent)
-    check_dest_available(dest_parent, dest_parts.leaf)?
-    clone_tree_staged_into_dest(src_cache_dir, dest_cache_dir, dest_parent, dest_parts)?
+    let empty = check_dest_available(dest_parent, dest_parts.leaf)?
+    defer close_pin(move empty)
+    clone_tree_staged_into_dest(src_cache_dir, dest_cache_dir, dest_parent, dest_parts, empty, "")?
 }
 
 /// Inspect pool slot counts without mutating the filesystem.
